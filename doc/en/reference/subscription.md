@@ -249,7 +249,7 @@ socks5://user:password@127.0.0.1:1080#local
 vless://00000000-0000-4000-8000-000000000000@example.com:443?security=tls#edge
 ```
 
-Blank lines, comments, and Shadowrocket `REMARKS=` / `STATUS=` metadata lines are ignored and produce no node warning. Every remaining line is parsed by `Node::from_share_link`. Unsupported or malformed lines are skipped with a warning; malformed or unsupported ECH entries (such as invalid Base64/RFC 9849 payloads, conflicting ECH query parameters, or unsupported `ech=` resolver URLs) are skipped individually (`malformed-subscription-entry`) without rejecting healthy siblings in the same subscription. Share links with a non-empty proxy plugin are also skipped because honk does not execute plugins. The body is rejected when it contains no supported node URI, including metadata-only bodies. See the [node reference](./nodes.md) for canonical share-link fields and protocols.
+Blank lines, comments, and Shadowrocket `REMARKS=` / `STATUS=` metadata lines are ignored and produce no node warning. Every remaining line is parsed by `Node::from_share_link`. Unsupported or malformed lines are skipped with a warning; malformed or unsupported ECH entries (such as invalid Base64/RFC 9849 payloads, conflicting ECH query parameters, or unsupported `ech=` resolver URLs) are skipped individually (`malformed-subscription-entry`) without rejecting healthy siblings in the same subscription. Native simple-obfs HTTP and TLS for Shadowsocks TCP. The body is rejected when it contains no supported node URI, including metadata-only bodies. See the [node reference](./nodes.md) for canonical share-link fields and protocols.
 
 ### Clash YAML and JSON
 
@@ -266,7 +266,7 @@ Accepted `type` values are `socks5`, `ss`/`shadowsocks`, `trojan`, `vmess`, `vle
 | `username` | `username` | Optional string. |
 | `password` | `password` | Optional string; VLESS applies the precedence below. |
 | `cipher` | `encryption` | Optional string; VLESS applies the precedence below. |
-| `plugin`, `plugin-opts`, `plugin_opts` | — | Unsupported. An entry with any non-empty value is skipped before node publication. Mapping-valued options are rejected too. |
+| `plugin`, `plugin-opts`, `plugin_opts` | SS | SS supports simple-obfs HTTP and TLS. Clash accepts `plugin: obfs` with `mode` and optional `host` in `plugin-opts`. Other plugins and invalid options are skipped. |
 | `network` | `transport` or packet capability | Trojan/VMess/VLESS use a stream transport (`tcp`, `ws`, `grpc`, or `xhttp`); AnyTLS uses packet capability. |
 | `tls` | `tls` | Optional boolean. Trojan, AnyTLS, Hysteria2, TUIC, and Juicity default to TLS and reject explicit disabling. |
 | `servername`, `server-name`, `sni` | `sni` | Empty or whitespace-only names are absent; nonempty aliases must agree byte for byte. |
@@ -382,7 +382,7 @@ Canonical VLESS share links use exact `packetEncoding=auto|none|xudp|uot-v2`, `m
 
 ### SIP008 and sing-box JSON or YAML
 
-SIP008 and sing-box bodies may be JSON or the equivalent YAML. SIP008 `{"servers":[...]}` wrappers and bare server arrays import Shadowsocks `server`, `server_port`, `method`, `password`, and `remarks`. A wrapper `version` must be the integer `1` or `2`. Empty plugin fields are harmless. Active plugins remain unsupported.
+SIP008 and sing-box bodies may be JSON or the equivalent YAML. SIP008 `{"servers":[...]}` wrappers and bare server arrays import Shadowsocks `server`, `server_port`, `method`, `password`, and `remarks`. A wrapper `version` must be the integer `1` or `2`. Empty plugin fields are harmless. Native simple-obfs HTTP and TLS for Shadowsocks TCP.
 
 sing-box profiles import supported entries from `outbounds`:
 

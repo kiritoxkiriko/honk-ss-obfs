@@ -1,3 +1,3 @@
 Added
 
-- Static Shadowsocks nodes can use simple-obfs HTTP on TCP connections through the simple-obfs and obfs-local names.
+- Shadowsocks TCP supports native simple-obfs HTTP and TLS for static nodes and supported subscription formats.

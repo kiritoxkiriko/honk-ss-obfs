@@ -523,6 +523,21 @@ fn structural_or_unknown_only_sing_box_body_is_rejected() {
 }
 
 #[test]
+fn simple_obfs_tls_imports_from_sip008_and_sing_box() {
+    for input in [
+        r#"{"version":1,"servers":[{"remarks":"tls","server":"ss.example","server_port":8388,"method":"aes-256-gcm","password":"password","plugin":"obfs-local","plugin_opts":"obfs=tls;obfs-host=example.org"}]}"#,
+        r#"{"outbounds":[{"type":"shadowsocks","tag":"tls","server":"ss.example","server_port":8388,"method":"aes-256-gcm","password":"password","plugin":"simple-obfs","plugin_opts":"obfs=tls;obfs-host=example.org"}]}"#,
+    ] {
+        let nodes = parse_json_subscription(json(input), None).unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            nodes[0].shadowsocks().unwrap().simple_obfs_options(),
+            Some("obfs=tls;obfs-host=example.org")
+        );
+    }
+}
+
+#[test]
 fn configured_sip008_plugin_is_not_imported_as_plain_shadowsocks() {
     assert!(
         parse_json_subscription(

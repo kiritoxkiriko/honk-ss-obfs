@@ -307,7 +307,7 @@ fn test_parse_subscription_keeps_valid_sibling_after_intrinsic_rejection() {
 }
 
 #[test]
-fn test_parse_subscription_skips_proxy_plugins() {
+fn test_parse_subscription_keeps_only_supported_ss_plugins() {
     let clash = Subscription {
         sub_type: SubscriptionType::Clash,
         ..Default::default()
@@ -325,6 +325,8 @@ fn test_parse_subscription_skips_proxy_plugins() {
     plugin-opts:
       mode: http
       host: mask.example
+  - {name: other, type: ss, server: ss.example, port: 8388, cipher: aes-128-gcm, password: secret, plugin: other}
+  - {name: bad, type: ss, server: ss.example, port: 8388, cipher: aes-128-gcm, password: secret, plugin: obfs, plugin-opts: {mode: bad}}
   - name: plain
     type: socks5
     server: 127.0.0.1
@@ -332,8 +334,12 @@ fn test_parse_subscription_skips_proxy_plugins() {
 "#,
     )
     .unwrap();
-    assert_eq!(clash_nodes.len(), 1);
-    assert_eq!(clash_nodes[0].name, "plain");
+    assert_eq!(clash_nodes.len(), 2);
+    assert_eq!(
+        clash_nodes[0].shadowsocks().unwrap().simple_obfs_options(),
+        Some("obfs=http;obfs-host=mask.example")
+    );
+    assert_eq!(clash_nodes[1].name, "plain");
 
     let simple = Subscription {
         sub_type: SubscriptionType::Simple,
@@ -343,12 +349,18 @@ fn test_parse_subscription_skips_proxy_plugins() {
         &simple,
         concat!(
             "ss://YWVzLTI1Ni1nY206cGFzcw@1.2.3.4:8388?plugin=obfs-local%3Bobfs%3Dhttp#obfs\n",
+            "ss://YWVzLTI1Ni1nY206cGFzcw@1.2.3.4:8388?plugin=obfs-local%3Bobfs%3Dunknown#bad\n",
+            "ss://YWVzLTI1Ni1nY206cGFzcw@1.2.3.4:8388?plugin=unknown#other\n",
             "socks5://127.0.0.1:1080#plain"
         ),
     )
     .unwrap();
-    assert_eq!(simple_nodes.len(), 1);
-    assert_eq!(simple_nodes[0].name, "plain");
+    assert_eq!(simple_nodes.len(), 2);
+    assert_eq!(
+        simple_nodes[0].shadowsocks().unwrap().simple_obfs_options(),
+        Some("obfs=http")
+    );
+    assert_eq!(simple_nodes[1].name, "plain");
 }
 
 #[tokio::test]

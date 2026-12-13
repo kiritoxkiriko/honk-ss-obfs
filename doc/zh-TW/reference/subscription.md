@@ -256,7 +256,7 @@ socks5://user:password@127.0.0.1:1080#local
 vless://00000000-0000-4000-8000-000000000000@example.com:443?security=tls#edge
 ```
 
-空行、註釋和 Shadowrocket 的 `REMARKS=`、`STATUS=` 中繼資料行，honk 會忽略，也不產生節點 warning。其餘每行交給 `Node::from_share_link` 解析；不支援或格式錯誤的行會略過並記 warning，格式錯誤或不支援的 ECH 條目（例如無效的 Base64/RFC 9849 酬載、衝突的 ECH 查詢參數或不支援的 `ech=` 解析器 URL）會逐條略過（`malformed-subscription-entry`），不會拒絕同一訂閱中的正常節點。honk 不執行代理外掛，所以帶非空外掛值的分享連結也略過。正文裡沒有一個受支援的節點 URI 時，包括只有中繼資料的正文，honk 拒絕整個正文。標準的分享連結欄位和協定見[節點參考](./nodes.md)。
+空行、註釋和 Shadowrocket 的 `REMARKS=`、`STATUS=` 中繼資料行，honk 會忽略，也不產生節點 warning。其餘每行交給 `Node::from_share_link` 解析；不支援或格式錯誤的行會略過並記 warning，格式錯誤或不支援的 ECH 條目（例如無效的 Base64/RFC 9849 酬載、衝突的 ECH 查詢參數或不支援的 `ech=` 解析器 URL）會逐條略過（`malformed-subscription-entry`），不會拒絕同一訂閱中的正常節點。SS TCP 原生支援 simple-obfs HTTP 和 TLS。正文裡沒有一個受支援的節點 URI 時，包括只有中繼資料的正文，honk 拒絕整個正文。標準的分享連結欄位和協定見[節點參考](./nodes.md)。
 
 ### Clash YAML 與 JSON
 
@@ -273,7 +273,7 @@ vless://00000000-0000-4000-8000-000000000000@example.com:443?security=tls#edge
 | `username` | `username` | 可選 string。 |
 | `password` | `password` | 可選 string；VLESS 按下文列出的優先順序取值。 |
 | `cipher` | `encryption` | 可選加密演算法；VLESS 的欄位優先順序見下文。 |
-| `plugin`, `plugin-opts`, `plugin_opts` | — | 不支援。任一欄位非空時，honk 在釋出節點前略過該條目，對映型別的 options 也拒絕。 |
+| `plugin`, `plugin-opts`, `plugin_opts` | SS | SS 支援 simple-obfs HTTP 和 TLS。Clash 可用 `plugin: obfs`，在 `plugin-opts` 中設定 `mode` 和可選的 `host`。略過其他外掛及無效參數。 |
 | `network` | `transport` 或封包網路 capability | Trojan/VMess/VLESS 用流傳輸，可取 `tcp`、`ws`、`grpc`、`xhttp`；AnyTLS 用封包網路 capability。 |
 | `tls` | `tls` | 可選 bool。Trojan、AnyTLS、Hysteria2、TUIC 和 Juicity 預設啟用 TLS，明確關閉會被拒絕。 |
 | `servername`、`server-name`、`sni` | `sni` | 空值或純空白名稱視為未指定；非空別名必須逐位元組一致。 |
@@ -389,7 +389,7 @@ VLESS 欄位會在派生節點身分前應用：
 
 ### SIP008 與 sing-box JSON 或 YAML
 
-SIP008 和 sing-box 正文可以是 JSON，也可以是等價的 YAML。SIP008 的 `{"servers":[...]}` 封裝和裸伺服器陣列會匯入 Shadowsocks 的 `server`、`server_port`、`method`、`password` 和 `remarks`。封裝裡的 `version` 必須是整數 `1` 或 `2`。空的外掛欄位不會導致拒絕；有效的外掛設定仍不受支援。
+SIP008 和 sing-box 正文可以是 JSON，也可以是等價的 YAML。SIP008 的 `{"servers":[...]}` 封裝和裸伺服器陣列會匯入 Shadowsocks 的 `server`、`server_port`、`method`、`password` 和 `remarks`。封裝裡的 `version` 必須是整數 `1` 或 `2`。空的外掛欄位不會導致拒絕；SS TCP 原生支援 simple-obfs HTTP 和 TLS。
 
 sing-box 設定從 `outbounds` 匯入受支援的條目：
 

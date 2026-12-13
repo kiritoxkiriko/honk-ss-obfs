@@ -142,7 +142,7 @@ fn validate_source(mapping: &Mapping) -> Result<ProxySource, &'static str> {
     reject_active_unless(
         mapping,
         &["plugin", "plugin-opts", "plugin_opts"],
-        false,
+        protocol == NodeProtocol::SS,
         "proxy plugins are unsupported",
     )?;
     if !supports_tls(protocol)
@@ -307,6 +307,59 @@ fn validate_source(mapping: &Mapping) -> Result<ProxySource, &'static str> {
     })
 }
 
+fn apply_ss_plugin(
+    mapping: &Mapping,
+    config: &mut honk_config::node::ShadowsocksConfig,
+) -> Result<(), &'static str> {
+    if !has_active(mapping, &["plugin", "plugin-opts", "plugin_opts"]) {
+        return Ok(());
+    }
+    let plugin = yaml_text_alias(mapping, &["plugin"])?;
+    if !matches!(
+        plugin.as_deref(),
+        Some("obfs" | "simple-obfs" | "obfs-local")
+    ) {
+        return Err("unsupported SS plugin");
+    }
+    let mut values = ["plugin-opts", "plugin_opts"]
+        .into_iter()
+        .filter_map(|key| yaml_value(mapping, key));
+    let value = values.next().ok_or("missing simple-obfs options")?;
+    if values.any(|v| v != value) {
+        return Err("conflicting simple-obfs options");
+    }
+    let opts = if let Some(fields) = value.as_mapping() {
+        if fields
+            .keys()
+            .any(|key| !matches!(key.as_str(), Some("mode" | "host")))
+        {
+            return Err("unsupported simple-obfs field");
+        }
+        let mode = yaml_text_alias(fields, &["mode"])?.ok_or("missing simple-obfs mode")?;
+        if !matches!(mode.as_str(), "http" | "tls") {
+            return Err("unsupported simple-obfs mode");
+        }
+        let mut opts = format!("obfs={mode}");
+        if let Some(host) = yaml_text_alias(fields, &["host"])? {
+            if host.contains([';', '\\']) {
+                return Err("invalid simple-obfs host");
+            }
+            opts.push_str(";obfs-host=");
+            opts.push_str(&host);
+        }
+        opts
+    } else {
+        value
+            .as_str()
+            .ok_or("invalid simple-obfs options")?
+            .to_owned()
+    };
+    honk_config::node::SimpleObfs::parse(&opts)?;
+    config.plugin = Some("simple-obfs".into());
+    config.plugin_opts = Some(opts);
+    Ok(())
+}
+
 fn apply_protocol(mapping: &Mapping, node: &mut Node) -> Result<(), &'static str> {
     let username = yaml_text_alias(mapping, &["username"])?;
     let password = yaml_text_alias(mapping, &["password"])?;
@@ -314,6 +367,7 @@ fn apply_protocol(mapping: &Mapping, node: &mut Node) -> Result<(), &'static str
 
     match &mut node.outbound {
         OutboundConfig::Shadowsocks(config) => {
+            apply_ss_plugin(mapping, config)?;
             config.password = password;
             config.encryption = cipher;
         }

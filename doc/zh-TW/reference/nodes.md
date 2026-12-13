@@ -31,7 +31,7 @@ Node 模型包含下列欄位。分享連結會從協定方案、userinfo、位�
 | `encryption` | string? | `null` | SS/VMess 加密方式或 VLESS Encryption 用戶端字串；Shadowsocks 省略時在撥號階段回退到 `aes-128-gcm`。見 [Encryption](#encryption)。 |
 | `packet_encoding` | `VlessUdpEncoding` | VLESS 為 `auto` | VLESS 回退編碼：`auto`、`native`、`xudp` 或 `uot-v2`；標準 URI 的 `packetEncoding=none` 對映為 `native`。 |
 | `multiplex` | `VlessMultiplex` | VLESS 為 `{"protocol":"off"}` | VLESS carrier 選擇：`off`、`h2` 或 `xray`；形態見 [VLESS UDP 與多路複用](#vless-udp-and-multiplexing)。 |
-| `plugin` / `plugin_opts` | string? | `null` | SIP002 外掛後設資料；代理外掛不受支援，訂閱匯入會拒絕非空值。 |
+| `plugin` / `plugin_opts` | string? | `null` | SS TCP 原生支援 simple-obfs HTTP 和 TLS。 |
 | `transport` | string | `"tcp"` | 流傳輸：空值或 `tcp`、`ws`、`grpc`，或輸入 `splithttp` 正規化成的 `xhttp`；見[流傳輸](#流傳輸)。 |
 | `tls` | bool | `false` | 流 TLS 旗標；Trojan 與 AnyTLS 連結會開啟它，標準 VLESS 連結保留歷史上預設開啟的行為。 |
 | `sni` | string? | `null` | TLS 伺服器端名稱；非空的 `sni` 與 `peer` 必須一致，未被傳輸層使用的 `host` 作為回退值。 |
@@ -915,7 +915,7 @@ XHTTP 以外，未知查詢 key 會被忽略，因此拼錯 key 名不會報錯�
 
 明文 `method:password` userinfo 中的方法本身可以是 Base64，例如 `ss://YWVzLTEyOC1nY20=:password@host:port`。無法得到方法和密碼的 userinfo 會整體當成密碼，方法回退到 `aes-128-gcm`。
 
-honk 不執行 Shadowsocks 外掛。`plugin=name;options`、`plugin-opts` 和 `plugin_opts` 只當成後設資料保留；其他 scheme 出現這些 key 會被拒絕。
+SS 分享連結支援 `simple-obfs`、別名 `obfs-local` 及獨立的 `plugin-opts` 或 `plugin_opts`。可選 `obfs=http` 或 `obfs=tls`，預設使用 `obfs-host=cloudfront.net`。HTTP 支援 `http-method`（預設 `GET`）和 `obfs-uri`（預設 `/`）。TLS 模式僅做封裝，不提供憑證驗證。UDP 保持原樣，無需執行外部外掛。
 
 SOCKS5 只在連結同時帶有使用者名稱和密碼時提供使用者名稱/密碼認證，兩者各不得超過 255 位元組。
 

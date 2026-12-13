@@ -164,6 +164,9 @@ impl<'a> AdmissionOwner<'a> {
         match kind {
             IndexedOutcomeKind::Node(node) => {
                 if node.shadowsocks().is_some_and(|config| {
+                    if let Some(opts) = config.simple_obfs_options() {
+                        return honk_config::node::SimpleObfs::parse(opts).is_err();
+                    }
                     config
                         .plugin
                         .as_deref()
