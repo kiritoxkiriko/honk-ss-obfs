@@ -913,7 +913,11 @@ async fn simple_obfs_http_echo() {
 async fn simple_obfs_fragmented_upgrade_and_coalesced_payload() {
     use tokio::io::AsyncReadExt;
     let (a, mut b) = tokio::io::duplex(5);
-    let mut client = obfs::wrap(a, "example.test".into());
+    let mut client = obfs::wrap(
+        a,
+        honk_config::node::SimpleObfs::parse("obfs=http").unwrap(),
+        80,
+    );
     tokio::spawn(async move {
         b.write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\nbody")
             .await
@@ -928,12 +932,15 @@ async fn simple_obfs_fragmented_upgrade_and_coalesced_payload() {
 async fn simple_obfs_invalid_headers_and_options() {
     use tokio::io::AsyncReadExt;
     for invalid in [
-        "obfs=tls",
+        "obfs=unknown",
+        "obfs=tls;http-method=GET",
+        "obfs=http;obfs-uri=/bad\r\n",
+        "obfs=http;http-method=A B",
         "obfs=http;obfs-host=x\r\nInjected: y",
         "obfs=http;obfs-host=",
         "obfs=http;obfs=tls",
     ] {
-        assert!(obfs::authority(invalid, 80).is_err());
+        assert!(honk_config::node::SimpleObfs::parse(invalid).is_err());
     }
     for response in [
         b"HTTP/1.1 403 Forbidden\r\n\r\n".to_vec(),
@@ -941,7 +948,11 @@ async fn simple_obfs_invalid_headers_and_options() {
         b"HTTP/1.1 101 ".to_vec(),
     ] {
         let (a, mut b) = tokio::io::duplex(9000);
-        let mut client = obfs::wrap(a, "example.test".into());
+        let mut client = obfs::wrap(
+            a,
+            honk_config::node::SimpleObfs::parse("obfs=http").unwrap(),
+            80,
+        );
         b.write_all(&response).await.unwrap();
         drop(b);
         assert!(client.read_u8().await.is_err());

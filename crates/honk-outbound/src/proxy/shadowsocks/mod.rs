@@ -348,8 +348,8 @@ impl ShadowsocksHandler {
         let method = config.encryption.as_deref().unwrap_or("aes-128-gcm");
         let password = config.password.as_deref().unwrap_or("");
         if let Some(options) = config.simple_obfs_options() {
-            let host = obfs::authority(options, node.port)?;
-            let server = obfs::wrap(server, host);
+            let mode = honk_config::node::SimpleObfs::parse(options).map_err(anyhow::Error::msg)?;
+            let server = obfs::wrap(server, mode, node.port);
             return self
                 .start_relay(method, password, server, header, target, target_domain)
                 .await;

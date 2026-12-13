@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 mod ech;
 mod headers;
 mod protocol;
+mod simple_obfs;
+pub use simple_obfs::SimpleObfs;
 mod validation;
 mod vless;
 mod wire;

@@ -316,6 +316,24 @@ fn test_ss_with_plugin() {
 }
 
 #[test]
+fn simple_obfs_options_distinguish_nodes_on_one_endpoint() {
+    let parse = |plugin: &str| {
+        Node::from_share_link(&format!(
+            "ss://YWVzLTI1Ni1nY206cGFzcw@ss.example:8388?plugin={plugin}#same"
+        ))
+        .unwrap()
+        .derive_id()
+    };
+    let http = parse("obfs-local%3Bobfs%3Dhttp");
+    assert_eq!(http, parse("simple-obfs&plugin_opts=obfs%3Dhttp"));
+    assert_ne!(http, parse("simple-obfs%3Bobfs%3Dtls"));
+    assert_ne!(
+        http,
+        parse("simple-obfs%3Bobfs%3Dhttp%3Bobfs-host%3Dexample.org")
+    );
+}
+
+#[test]
 fn test_trojan_ws_query() {
     let node = Node::from_share_link(
         "trojan://pw@example.com:443?type=ws&path=%2Fws&host=cdn.example.com&sni=sni.example.com#trojan-ws",

@@ -1,8 +1,10 @@
-//! One simple-obfs HTTP upgrade per SS TCP connection. The bytes after the
-//! header are ciphertext, without WebSocket frames.
+//! Native simple-obfs client framing for encrypted SS streams.
+mod tls;
+
 use super::AsyncReadWrite;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::{Buf, Bytes};
+use honk_config::node::SimpleObfs;
 use std::{
     io,
     pin::Pin,
@@ -12,35 +14,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 const LIMIT: usize = 8192;
 
-pub(super) fn authority(options: &str, port: u16) -> anyhow::Result<String> {
-    let mut mode = None;
-    let mut host = None;
-    for field in options.split(';').filter(|s| !s.is_empty()) {
-        match field.split_once('=') {
-            Some(("obfs", value)) if mode.is_none() => mode = Some(value),
-            Some(("obfs-host", value)) if host.is_none() => host = Some(value),
-            _ => anyhow::bail!("invalid or unsupported simple-obfs option"),
-        }
-    }
-    anyhow::ensure!(mode == Some("http"), "only simple-obfs HTTP is supported");
-    let host = host.unwrap_or("www.bing.com");
-    anyhow::ensure!(
-        host.len() <= 255 && !host.contains('@'),
-        "invalid obfs-host"
-    );
-    let authority = host
-        .parse::<http::uri::Authority>()
-        .map_err(|_| anyhow::anyhow!("invalid obfs-host"))?;
-    if port == 80 || authority.port().is_some() {
-        Ok(host.to_owned())
-    } else {
-        Ok(format!("{host}:{port}"))
-    }
-}
-
-pub(super) struct Http<T> {
+struct Http<T> {
     inner: T,
-    host: Option<String>,
+    request: Option<String>,
     pending: Bytes,
     response: Option<Vec<u8>>,
     extra: Bytes,
@@ -54,11 +30,19 @@ impl<T> std::fmt::Debug for Http<T> {
 
 pub(super) fn wrap<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     inner: T,
-    host: String,
+    mode: SimpleObfs,
+    port: u16,
 ) -> Box<dyn AsyncReadWrite> {
+    let (mut host, method, uri) = match mode {
+        SimpleObfs::Tls { host } => return Box::new(tls::Tls::new(inner, host)),
+        SimpleObfs::Http { host, method, uri } => (host, method, uri),
+    };
+    if port != 80 && !host.rsplit(']').next().unwrap_or_default().contains(':') {
+        host.push_str(&format!(":{port}"));
+    }
     Box::new(Http {
         inner,
-        host: Some(host),
+        request: Some(format!("{method} {uri} HTTP/1.1\r\nHost: {host}")),
         pending: Bytes::new(),
         response: Some(Vec::new()),
         extra: Bytes::new(),
@@ -88,10 +72,10 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Http<T> {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if let Some(host) = self.host.take() {
+        if let Some(request) = self.request.take() {
             let key = STANDARD.encode(rand::random::<[u8; 16]>());
             let n = buf.len().min(16384);
-            let mut req = format!("GET / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: curl/7.88.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nContent-Length: {n}\r\n\r\n").into_bytes();
+            let mut req = format!("{request}\r\nUser-Agent: curl/7.88.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nContent-Length: {n}\r\n\r\n").into_bytes();
             req.extend_from_slice(&buf[..n]);
             self.pending = req.into();
             // Both SS prologues flush before returning the stream.
@@ -151,5 +135,92 @@ impl<T: AsyncRead + Unpin> AsyncRead for Http<T> {
             return Poll::Ready(Ok(()));
         }
         Pin::new(&mut this.inner).poll_read(cx, dst)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn simple_obfs_custom_request() {
+        let mode = SimpleObfs::parse(r"obfs=http;obfs-uri=/abc\;d?q\=1;http-method=POST").unwrap();
+        let (a, mut b) = tokio::io::duplex(512);
+        let mut client = wrap(a, mode, 80);
+        client.write_all(b"abc").await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut req = String::new();
+        b.read_to_string(&mut req).await.unwrap();
+        assert!(req.starts_with("POST /abc;d?q=1 HTTP/1.1\r\nHost: cloudfront.net\r\n"));
+        assert!(req.ends_with("\r\n\r\nabc"));
+    }
+
+    fn reply() -> Vec<u8> {
+        let mut reply = vec![22, 3, 1, 0, 91, 2];
+        reply.resize(96, 0);
+        reply.extend_from_slice(&[20, 3, 3, 0, 1, 1, 22, 3, 3, 0, 2, 1, 2, 23, 3, 3, 0, 1, 3]);
+        reply
+    }
+
+    #[tokio::test]
+    async fn simple_obfs_tls_partial_io() {
+        let (a, mut b) = tokio::io::duplex(3);
+        let mut client = wrap(
+            a,
+            SimpleObfs::parse("obfs=tls;obfs-host=test.example").unwrap(),
+            443,
+        );
+        let peer = tokio::spawn(async move {
+            let mut buf = vec![];
+            b.read_to_end(&mut buf).await.unwrap();
+            let len = 5 + u16::from_be_bytes([buf[3], buf[4]]) as usize;
+            assert_eq!(&buf[138..145], &[0, 35, 0, 3, 7, 8, 9]);
+            assert_eq!(&buf[len - 12..len], b"test.example");
+            assert_eq!(&buf[len..len + 5], &[23, 3, 3, 64, 0]);
+            assert_eq!(&buf[len + 5 + 16384..], &[23, 3, 3, 0, 1, 6]);
+            b.write_all(&reply()).await.unwrap();
+        });
+        client.write_all(&[7, 8, 9]).await.unwrap();
+        client.write_all(&vec![6; 16385]).await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut result = vec![];
+        client.read_to_end(&mut result).await.unwrap();
+        peer.await.unwrap();
+        assert_eq!(result, [1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn simple_obfs_tls_rejects_truncated_and_bad_records() {
+        for pos in [0, 3, 5, 95, 96, 101, 102, 106, 108, 110, 114] {
+            let (a, mut b) = tokio::io::duplex(256);
+            let mut client = wrap(a, SimpleObfs::parse("obfs=tls").unwrap(), 443);
+            b.write_all(&reply()[..pos]).await.unwrap();
+            drop(b);
+            assert_eq!(
+                client
+                    .read_to_end(&mut Vec::new())
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+        }
+        for pos in [0, 4, 5, 96, 101, 102, 109] {
+            let (a, mut b) = tokio::io::duplex(256);
+            let mut client = wrap(a, SimpleObfs::parse("obfs=tls").unwrap(), 443);
+            let mut data = reply();
+            data[pos] ^= 1;
+            b.write_all(&data).await.unwrap();
+            drop(b);
+            assert_eq!(
+                client
+                    .read_to_end(&mut Vec::new())
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
     }
 }
