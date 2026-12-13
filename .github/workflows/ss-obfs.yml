@@ -4,6 +4,11 @@ on:
     branches: [ss-obfs]
     tags: ['**']
   workflow_dispatch:
+    inputs:
+      rebuild_ss1:
+        description: Rebuild and publish the original beta.7 SS.1 tag using its Zig builder
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -23,7 +28,35 @@ jobs:
           ref: 8fbcf0317dfcb56270281523196eb6b7f3d6897c
           path: openwrt-builder
           persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        if: inputs.rebuild_ss1
+        with:
+          version: 0.14.1
+      - name: Recover the pinned beta.7 release outside the Cargo workspace
+        if: inputs.rebuild_ss1
+        env:
+          GITHUB_RELEASE_TAG: v0.1.0-beta.7-ss.1
+          CORE_SHA: 9ea86b4e064fb97729aeab10d9219a5d25be7d7f
+        run: |
+          set -euo pipefail
+          test "$(git ls-remote origin "refs/tags/$GITHUB_RELEASE_TAG^{}" | cut -f1)" = "$CORE_SHA"
+          sudo apt-get update
+          sudo apt-get install -y ripgrep zstd libclang-dev cmake
+          cd openwrt-builder
+          sed -i "s|^CORE_REPOSITORY=.*|CORE_REPOSITORY=https://github.com/${GITHUB_REPOSITORY}.git|;s/^CORE_COMMIT=.*/CORE_COMMIT=$CORE_SHA/" ci/pins.env
+          export GITHUB_REF="refs/tags/$GITHUB_RELEASE_TAG"
+          export HONK_WORK_DIR="$RUNNER_TEMP/ss1-work"
+          export CARGO_HOME="$RUNNER_TEMP/ss1-cargo"
+          CORE_ARCHS=x86_64 CORE_LANE=stable bash ci/build-core.sh
+          cd ..
+          mkdir dist
+          tar -xzf "openwrt-builder/artifacts/cache/honk-core-$CORE_SHA-x86_64.tar.gz" \
+            --strip-components=1 -C dist "honk-core-$CORE_SHA-x86_64/honk-core"
+          test "$(dist/honk-core --version)" = "honk-core $GITHUB_RELEASE_TAG"
+          dist/honk-core config validate --help
+          ci/package-ss-core.sh dist/honk-core
       - name: Build eBPF and the OpenWrt-compatible Rust core
+        if: ${{ !inputs.rebuild_ss1 }}
         shell: bash
         run: |
           set -euo pipefail
@@ -61,7 +94,7 @@ jobs:
 
   publish:
     needs: build
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: (github.event_name == 'push' && github.ref_type == 'tag') || (inputs.rebuild_ss1 && github.ref == 'refs/heads/ss-obfs')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -78,6 +111,12 @@ jobs:
           set -euo pipefail
           cd dist
           sha256sum -c SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Honk SS HTTP $GITHUB_REF_NAME" \
-            --notes "Linux x86_64 musl with embedded eBPF and OpenWrt config validation. Core only. Commit $GITHUB_SHA." \
+          tag="$GITHUB_REF_NAME"
+          revision="$GITHUB_SHA"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            tag=v0.1.0-beta.7-ss.1
+            revision=9ea86b4e064fb97729aeab10d9219a5d25be7d7f
+          fi
+          gh release create "$tag" --verify-tag --title "Honk SS HTTP $tag" \
+            --notes "Linux x86_64 musl with embedded eBPF and OpenWrt config validation. Core only. Commit $revision." \
             honk-core honk-core-linux-x86_64.tar.gz SHA256SUMS
