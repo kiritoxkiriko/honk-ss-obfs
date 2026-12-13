@@ -1,3 +1,33 @@
+# Honk SS HTTP
+
+[English](README.md) · [下载本分支发布版](https://github.com/kiritoxkiriko/honk-ss-obfs/releases) · [查看构建产物](https://github.com/kiritoxkiriko/honk-ss-obfs/actions/workflows/ss-obfs.yml)
+
+本项目基于 [daeuniverse/honk](https://github.com/daeuniverse/honk)，默认分支为 `ss-obfs`。静态 Shadowsocks 节点可以直接在 Honk 进程里使用 simple-obfs HTTP。普通 SS 和 UDP 保持原有行为。
+
+### 节点配置
+
+在 SS 链接的节点名称片段之前使用查询参数 `plugin=simple-obfs%3Bobfs%3Dhttp%3Bobfs-host%3Dexample.org`。也支持 `obfs-local` 名称。仅支持 HTTP 混淆，订阅导入逻辑保持原样。详见[节点参数](doc/zh/reference/nodes.md)。
+
+### Linux x86_64、ARM64 和 OpenWrt 25.12
+
+官方发布版本标签后，Actions 每 30 分钟检查一次，并为新版本应用 SS HTTP 补丁。正式版、beta 和 RC 都会跟进，跳过 debug。发布名为官方标签加 `-obfs`，例如 `v0.1.0-beta.7-obfs`。两个架构都通过检查才发布。推送到 `ss-obfs` 或手动运行构建也可生成测试产物。
+
+用 `uname -m` 查看架构，下载对应的 `honk-core-linux-x86_64.tar.gz` 或 `honk-core-linux-aarch64.tar.gz` 以及 `SHA256SUMS`。在下载目录执行以下命令，解压后得到 `honk-core`。也可下载不带 `.tar.gz` 的同名二进制文件。
+
+```sh
+file="honk-core-linux-$(uname -m).tar.gz"
+awk -v name="$file" '$2 == name' SHA256SUMS | sha256sum -c - &&
+  tar -xzf "$file" honk-core &&
+  ./honk-core --version &&
+  ./honk-core config validate --config /etc/honk/config.dae
+```
+
+备份旧内核，停止 Honk 后只替换 `/usr/bin/honk-core`，按原启用状态恢复服务。启动 Honk 时请保持其他透明代理关闭。升级系统软件包可能会覆盖自定义内核。
+
+---
+
+## 上游项目原文及上游下载链接
+
 <div align="center">
 
 # honk

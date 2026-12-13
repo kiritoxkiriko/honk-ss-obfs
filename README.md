@@ -1,3 +1,33 @@
+# Honk SS HTTP
+
+[简体中文](README.zh.md) · [Releases](https://github.com/kiritoxkiriko/honk-ss-obfs/releases) · [Builds](https://github.com/kiritoxkiriko/honk-ss-obfs/actions/workflows/ss-obfs.yml)
+
+This fork of [daeuniverse/honk](https://github.com/daeuniverse/honk) adds native simple-obfs HTTP to static Shadowsocks TCP nodes. The default branch is `ss-obfs`. It runs in the Honk process and leaves UDP and plain SS unchanged.
+
+### Configuration
+
+Use the SIP002 query parameter `plugin=simple-obfs%3Bobfs%3Dhttp%3Bobfs-host%3Dexample.org` before the node name fragment. The alias `obfs-local` works too. TLS obfuscation, external plugins and changes to subscription import are outside this fork. See [node options](doc/en/reference/nodes.md).
+
+### Linux x86_64, ARM64 and OpenWrt 25.12
+
+Actions checks upstream every 30 minutes and applies the native SS HTTP patch to new stable, beta and RC tags, skipping debug builds. Each release uses the official tag plus `-obfs`, for example `v0.1.0-beta.7-obfs`. Publication requires both native builds to pass. Pushes to `ss-obfs` and manual builds produce test artifacts.
+
+Download `honk-core-linux-x86_64.tar.gz` or `honk-core-linux-aarch64.tar.gz` for your architecture along with `SHA256SUMS`. Run these commands in the download directory. Standalone binaries are also available without the `.tar.gz` suffix.
+
+```sh
+file="honk-core-linux-$(uname -m).tar.gz"
+awk -v name="$file" '$2 == name' SHA256SUMS | sha256sum -c - &&
+  tar -xzf "$file" honk-core &&
+  ./honk-core --version &&
+  ./honk-core config validate --config /etc/honk/config.dae
+```
+
+Keep a backup of the installed core. Stop Honk before replacing only `/usr/bin/honk-core`, then start it if previously enabled. Keep other transparent proxies stopped while Honk runs. A package upgrade may restore the upstream binary.
+
+---
+
+## Upstream documentation and release links
+
 <div align="center">
 
 # honk
