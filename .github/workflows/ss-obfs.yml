@@ -23,22 +23,32 @@ jobs:
           ref: 8fbcf0317dfcb56270281523196eb6b7f3d6897c
           path: openwrt-builder
           persist-credentials: false
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
-        with:
-          version: 0.14.1
-      - name: Build static Rust core with eBPF and OpenWrt config validation
+      - name: Build eBPF and the OpenWrt-compatible Rust core
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y ripgrep zstd libclang-dev cmake
-          cd openwrt-builder
-          sed -i "s|^CORE_REPOSITORY=.*|CORE_REPOSITORY=https://github.com/${GITHUB_REPOSITORY}.git|;s/^CORE_COMMIT=.*/CORE_COMMIT=$GITHUB_SHA/" ci/pins.env
-          CORE_ARCHS=x86_64 CORE_LANE=stable bash ci/build-core.sh
-          cd ..
+          patch=openwrt-builder/ci/patches/honk-core-config-validate.patch
+          echo "8ae263b0e3bbc97274a764a999af5bf1eff32c09219a4ef2dfd5da087d69001b  $patch" | sha256sum -c -
+          git apply "$patch"
+          source .github/ci/pins.env
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bpf-linker.tar.zst" \
+            "https://github.com/aya-rs/bpf-linker/releases/download/v$BPF_LINKER_VERSION/bpf-linker-x86_64-unknown-linux-musl.tar.zst"
+          echo "$BPF_LINKER_SHA256  $RUNNER_TEMP/bpf-linker.tar.zst" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/ss-bin"
+          zstd -dc "$RUNNER_TEMP/bpf-linker.tar.zst" | tar -xf - -C "$RUNNER_TEMP/ss-bin"
+          export PATH="$RUNNER_TEMP/ss-bin:$PATH"
+          (
+            cd crates/honk-ebpf
+            channel=$(cut -d '"' -f2 < <(grep '^channel' rust-toolchain.toml))
+            rustup toolchain install "$channel" --profile minimal --component rust-src --component llvm-tools
+            cargo +"$channel" build --locked --release -Zbuild-std=core --target bpfel-unknown-none
+            obj=target/bpfel-unknown-none/release/honk-ebpf
+            readelf -S "$obj" | grep '\.BTF'
+            printf '%s' "$channel" > "$obj.toolchain"
+          )
+          ci/build-musl.sh honk-core --locked --no-default-features --features clash-api,ebpf,rprx,native-api
           mkdir dist
-          tar -xzf "openwrt-builder/artifacts/cache/honk-core-$GITHUB_SHA-x86_64.tar.gz" \
-            --strip-components=1 -C dist "honk-core-$GITHUB_SHA-x86_64/honk-core"
+          cp target/x86_64-unknown-linux-musl/release/honk-core dist/
           dist/honk-core --version
           dist/honk-core config validate --help
           if readelf -l dist/honk-core | grep 'INTERP'; then exit 1; fi

@@ -10,7 +10,7 @@ Use the SIP002 query parameter `plugin=simple-obfs%3Bobfs%3Dhttp%3Bobfs-host%3De
 
 ### Linux x86_64 and OpenWrt 25.12
 
-Each push to `ss-obfs` builds an Actions artifact. Pushing a new tag from this branch also publishes a GitHub Release containing `honk-core`, `honk-core-linux-x86_64.tar.gz` and `SHA256SUMS`. The static musl build embeds eBPF and includes both APIs and the OpenWrt configuration validator. The workflow uses a pinned [OpenWrt builder](https://github.com/kenzok8/openwrt-honk/tree/8fbcf0317dfcb56270281523196eb6b7f3d6897c).
+Each push to `ss-obfs` builds an Actions artifact. Pushing a new tag from this branch also publishes a GitHub Release containing `honk-core`, `honk-core-linux-x86_64.tar.gz` and `SHA256SUMS`. The static musl build embeds eBPF and includes both APIs and the OpenWrt configuration validator. The workflow uses Alpine and a pinned [OpenWrt validation patch](https://github.com/kenzok8/openwrt-honk/tree/8fbcf0317dfcb56270281523196eb6b7f3d6897c).
 
 For an existing compatible installation, download the three files to one directory, run `sha256sum -c SHA256SUMS`, then `chmod +x honk-core` and `./honk-core config validate --config /etc/honk/config.dae`. Keep a backup of the installed core. Stop Honk before replacing only `/usr/bin/honk-core`, then start it if previously enabled. Keep other transparent proxies stopped while Honk runs. A package upgrade may restore the upstream binary.
 

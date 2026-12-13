@@ -10,7 +10,7 @@
 
 ### Linux x86_64 和 OpenWrt 25.12
 
-推送到 `ss-obfs` 后可在 Actions 下载构建产物。在该分支推送新 tag 后，GitHub Release 自动发布 `honk-core`、`honk-core-linux-x86_64.tar.gz` 和 `SHA256SUMS`。流水线使用[固定版本的 OpenWrt 构建脚本](https://github.com/kenzok8/openwrt-honk/tree/8fbcf0317dfcb56270281523196eb6b7f3d6897c)，静态链接 musl，内置 eBPF、原生 API、Clash API 和配置校验命令。
+推送到 `ss-obfs` 后可在 Actions 下载构建产物。在该分支推送新 tag 后，GitHub Release 自动发布 `honk-core`、`honk-core-linux-x86_64.tar.gz` 和 `SHA256SUMS`。流水线使用[固定版本的 OpenWrt 配置校验补丁](https://github.com/kenzok8/openwrt-honk/tree/8fbcf0317dfcb56270281523196eb6b7f3d6897c)，静态链接 musl，内置 eBPF、原生 API、Clash API 和配置校验命令。
 
 已有兼容的 Honk 环境时，将三个文件放在同一目录，运行 `sha256sum -c SHA256SUMS` 校验。再执行 `chmod +x honk-core` 和 `./honk-core config validate --config /etc/honk/config.dae`。备份旧内核，停止 Honk 后只替换 `/usr/bin/honk-core`，按原启用状态恢复服务。启动 Honk 时请保持其他透明代理关闭。升级系统软件包可能会覆盖自定义内核。
 
