@@ -31,7 +31,7 @@ Flat structured input requires `name`, `protocol`, `address` and `port`, even wh
 | `encryption` | string? | `null` | SS/VMess cipher or VLESS Encryption client string; Shadowsocks falls back to `aes-128-gcm` at dial time when omitted. See [Encryption](#encryption). |
 | `packet_encoding` | `VlessUdpEncoding` | VLESS `auto` | VLESS fallback encoding: `auto`, `native`, `xudp` or `uot-v2`; the canonical URI `packetEncoding=none` maps to `native`. |
 | `multiplex` | `VlessMultiplex` | VLESS `{"protocol":"off"}` | VLESS carrier selection: `off`, `h2` or `xray`; shapes are under [VLESS UDP and multiplexing](#vless-udp-and-multiplexing). |
-| `plugin` / `plugin_opts` | string? | `null` | SIP002 plugin metadata; subscription import rejects a non-empty value because proxy plugins are unsupported. |
+| `plugin` / `plugin_opts` | string? | `null` | Static SS nodes support simple-obfs HTTP. Subscription import still skips plugin entries. |
 | `transport` | string | `"tcp"` | Stream transport: empty or `tcp`, `ws`, `grpc`, or canonical `xhttp`, which input `splithttp` normalizes to; see [Stream transports](#stream-transports). |
 | `tls` | bool | `false` | Stream TLS flag; Trojan and AnyTLS links enable it, and canonical VLESS links keep the historical enabled default. |
 | `sni` | string? | `null` | TLS server name; non-empty `sni` and `peer` claims must agree, then an unconsumed `host` supplies the fallback. |
@@ -929,7 +929,7 @@ Outside XHTTP, unknown query keys are ignored, so a misspelled key produces no e
 
 In plain `method:password` userinfo the method may itself be Base64, such as `ss://YWVzLTEyOC1nY20=:password@host:port`. Userinfo that yields no method and password becomes the whole password, and the method falls back to `aes-128-gcm`.
 
-honk runs no Shadowsocks plugins. `plugin=name;options`, `plugin-opts` and `plugin_opts` are kept only as metadata, and other schemes reject these keys.
+Static SS links accept `plugin=simple-obfs%3Bobfs%3Dhttp%3Bobfs-host%3Dexample.org`. The alias `obfs-local` and separate `plugin-opts` or `plugin_opts` work too. TCP starts with an HTTP Upgrade using the specified host or `www.bing.com`. UDP is unchanged. Other obfuscation modes on these two names fail TCP dialing. No external process is needed.
 
 SOCKS5 offers username/password authentication only when the link has both; each must fit in 255 bytes.
 
