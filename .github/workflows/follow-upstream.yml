@@ -1,0 +1,54 @@
+name: Follow Honk tags
+on:
+  schedule:
+    - cron: '13,43 * * * *'
+  workflow_dispatch:
+  push:
+    branches: [ss-obfs]
+    paths: ['.github/workflows/follow-upstream.yml', 'ci/follow_upstream.py']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: follow-honk-tags
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.repository == 'kiritoxkiriko/honk-ss-obfs' && github.ref == 'refs/heads/ss-obfs'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    outputs:
+      releases: ${{ steps.tags.outputs.releases }}
+      failed: ${{ steps.tags.outputs.failed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - id: tags
+        run: python3 ci/follow_upstream.py
+
+  conflicts:
+    needs: prepare
+    if: needs.prepare.outputs.failed == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo 'Some tags failed preparation. See prepare logs.' >&2 && exit 1
+
+  # A push using GITHUB_TOKEN does not trigger a second push workflow.
+  release:
+    needs: prepare
+    if: needs.prepare.outputs.releases != '[]'
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.prepare.outputs.releases) }}
+    uses: ./.github/workflows/ss-obfs.yml
+    with:
+      release_tag: ${{ matrix.release_tag }}
+      source_sha: ${{ matrix.source_sha }}

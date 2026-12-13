@@ -2,67 +2,37 @@ name: Honk SS core
 on:
   push:
     branches: [ss-obfs]
-    tags: ['**']
+    tags: ['v*-obfs']
   workflow_dispatch:
+  workflow_call:
     inputs:
-      rebuild_ss1:
-        description: Rebuild and publish the original beta.7 SS.1 tag using its Zig builder
-        type: boolean
-        default: false
+      source_sha:
+        required: true
+        type: string
+      release_tag:
+        required: true
+        type: string
 
 permissions:
   contents: read
 
+env:
+  RELEASE_TAG: ${{ inputs.release_tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
+  SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
+
 jobs:
-  build:
+  ebpf:
     if: github.repository == 'kiritoxkiriko/honk-ss-obfs'
     runs-on: ubuntu-24.04
-    timeout-minutes: 65
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: ${{ inputs.source_sha || github.sha }}
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: kenzok8/openwrt-honk
-          ref: 8fbcf0317dfcb56270281523196eb6b7f3d6897c
-          path: openwrt-builder
-          persist-credentials: false
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
-        if: inputs.rebuild_ss1
-        with:
-          version: 0.14.1
-      - name: Recover the pinned beta.7 release outside the Cargo workspace
-        if: inputs.rebuild_ss1
-        env:
-          GITHUB_RELEASE_TAG: v0.1.0-beta.7-ss.1
-          CORE_SHA: 9ea86b4e064fb97729aeab10d9219a5d25be7d7f
+      - name: Build shared eBPF object
         run: |
           set -euo pipefail
-          test "$(git ls-remote origin "refs/tags/$GITHUB_RELEASE_TAG^{}" | cut -f1)" = "$CORE_SHA"
-          sudo apt-get update
-          sudo apt-get install -y ripgrep zstd libclang-dev cmake
-          cd openwrt-builder
-          sed -i "s|^CORE_REPOSITORY=.*|CORE_REPOSITORY=https://github.com/${GITHUB_REPOSITORY}.git|;s/^CORE_COMMIT=.*/CORE_COMMIT=$CORE_SHA/" ci/pins.env
-          export GITHUB_REF="refs/tags/$GITHUB_RELEASE_TAG"
-          export HONK_WORK_DIR="$RUNNER_TEMP/ss1-work"
-          export CARGO_HOME="$RUNNER_TEMP/ss1-cargo"
-          CORE_ARCHS=x86_64 CORE_LANE=stable bash ci/build-core.sh
-          cd ..
-          mkdir dist
-          tar -xzf "openwrt-builder/artifacts/cache/honk-core-$CORE_SHA-x86_64.tar.gz" \
-            --strip-components=1 -C dist "honk-core-$CORE_SHA-x86_64/honk-core"
-          test "$(dist/honk-core --version)" = "honk-core $GITHUB_RELEASE_TAG"
-          dist/honk-core config validate --help
-          ci/package-ss-core.sh dist/honk-core
-      - name: Build eBPF and the OpenWrt-compatible Rust core
-        if: ${{ !inputs.rebuild_ss1 }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          patch=openwrt-builder/ci/patches/honk-core-config-validate.patch
-          echo "8ae263b0e3bbc97274a764a999af5bf1eff32c09219a4ef2dfd5da087d69001b  $patch" | sha256sum -c -
-          git apply "$patch"
           source .github/ci/pins.env
           curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bpf-linker.tar.zst" \
             "https://github.com/aya-rs/bpf-linker/releases/download/v$BPF_LINKER_VERSION/bpf-linker-x86_64-unknown-linux-musl.tar.zst"
@@ -79,44 +49,83 @@ jobs:
             readelf -S "$obj" | grep '\.BTF'
             printf '%s' "$channel" > "$obj.toolchain"
           )
-          ci/build-musl.sh honk-core --locked --no-default-features --features clash-api,ebpf,rprx,native-api
-          mkdir dist
-          cp target/x86_64-unknown-linux-musl/release/honk-core dist/
-          dist/honk-core --version
-          dist/honk-core config validate --help
-          if readelf -l dist/honk-core | grep 'INTERP'; then exit 1; fi
-          ci/package-ss-core.sh dist/honk-core
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: honk-core-linux-x86_64
+          name: ${{ inputs.release_tag || 'local' }}-ebpf
+          path: |
+            crates/honk-ebpf/target/bpfel-unknown-none/release/honk-ebpf
+            crates/honk-ebpf/target/bpfel-unknown-none/release/honk-ebpf.toolchain
+          retention-days: 1
+          if-no-files-found: error
+
+  build:
+    needs: ebpf
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x86_64, runner: ubuntu-24.04}
+          - {arch: aarch64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: kenzok8/openwrt-honk
+          ref: 8fbcf0317dfcb56270281523196eb6b7f3d6897c
+          path: openwrt-builder
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: ${{ inputs.release_tag || 'local' }}-ebpf
+          path: crates/honk-ebpf/target/bpfel-unknown-none/release
+      - name: Build and verify Linux ${{ matrix.arch }} musl
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          patch=openwrt-builder/ci/patches/honk-core-config-validate.patch
+          echo "8ae263b0e3bbc97274a764a999af5bf1eff32c09219a4ef2dfd5da087d69001b  $patch" | sha256sum -c -
+          git apply "$patch"
+          obj=crates/honk-ebpf/target/bpfel-unknown-none/release/honk-ebpf
+          touch "$obj" "$obj.toolchain"
+          if [[ -n "$RELEASE_TAG" ]]; then export GITHUB_REF="refs/tags/$RELEASE_TAG"; fi
+          ci/build-musl.sh honk-core --locked --no-default-features --features clash-api,ebpf,rprx,native-api
+          ci/package-ss-core.sh "$ARCH"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ inputs.release_tag || 'local' }}-honk-core-linux-${{ matrix.arch }}
           path: dist/*
           if-no-files-found: error
 
   publish:
     needs: build
-    if: (github.event_name == 'push' && github.ref_type == 'tag') || (inputs.rebuild_ss1 && github.ref == 'refs/heads/ss-obfs')
+    if: inputs.release_tag || (github.event_name == 'push' && github.ref_type == 'tag')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: honk-core-linux-x86_64
+          pattern: ${{ inputs.release_tag || 'local' }}-honk-core-linux-*
+          merge-multiple: true
           path: dist
-      - name: Publish verified tag assets
+      - name: Verify both architectures and publish one release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           cd dist
+          [[ "$RELEASE_TAG" =~ ^v[0-9][a-zA-Z0-9.+-]*-obfs$ ]]
+          cat honk-core-linux-{x86_64,aarch64}.sha256 > SHA256SUMS
           sha256sum -c SHA256SUMS
-          tag="$GITHUB_REF_NAME"
-          revision="$GITHUB_SHA"
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            tag=v0.1.0-beta.7-ss.1
-            revision=9ea86b4e064fb97729aeab10d9219a5d25be7d7f
-          fi
-          gh release create "$tag" --verify-tag --title "Honk SS HTTP $tag" \
-            --notes "Linux x86_64 musl with embedded eBPF and OpenWrt config validation. Core only. Commit $revision." \
-            honk-core honk-core-linux-x86_64.tar.gz SHA256SUMS
+          files=(honk-core-linux-{x86_64,aarch64}{,.tar.gz})
+          for f in "${files[@]}"; do test -s "$f"; done
+          gh release create "$RELEASE_TAG" --verify-tag --title "Honk $RELEASE_TAG" \
+            --notes "Upstream ${RELEASE_TAG%-obfs} with native Shadowsocks HTTP obfuscation. Static Linux x86_64 and ARM64 binaries include eBPF and OpenWrt config validation. Commit $SOURCE_SHA." \
+            "${files[@]}" SHA256SUMS

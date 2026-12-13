@@ -1,14 +1,27 @@
 #!/usr/bin/env bash
 set -euo pipefail
-core=${1:?path to honk-core}
-test -x "$core"
-root=$(cd "$(dirname "$0")/.." && pwd)
-cd "$(dirname "$core")"
-test "$(basename "$core")" = honk-core
-tar -czf honk-core-linux-x86_64.tar.gz honk-core -C "$root" LICENSE
-tar -xOzf honk-core-linux-x86_64.tar.gz honk-core | cmp - honk-core
-if command -v sha256sum >/dev/null; then
-    sha256sum honk-core honk-core-linux-x86_64.tar.gz > SHA256SUMS
-else
-    shasum -a 256 honk-core honk-core-linux-x86_64.tar.gz > SHA256SUMS
+arch=${1:?expected x86_64 or aarch64}
+case "$arch" in
+  x86_64) machine='Advanced Micro Devices X86-64' ;;
+  aarch64) machine=AArch64 ;;
+  *) exit 2 ;;
+esac
+export LC_ALL=C
+core="target/$arch-unknown-linux-musl/release/honk-core"
+test "$(uname -m)" = "$arch"
+readelf -h "$core" | grep -F "$machine"
+if readelf -l "$core" | grep INTERP || readelf -d "$core" | grep NEEDED; then
+  echo 'Expected a static binary' >&2
+  exit 1
 fi
+"$core" --version
+"$core" config validate --help
+grep -aFq 'invalid simple-obfs HTTP upgrade' "$core"
+mkdir -p dist
+asset=honk-core-linux-$arch
+install -m 755 "$core" "dist/$asset"
+tar -czf "dist/$asset.tar.gz" LICENSE -C "$(dirname "$core")" honk-core
+tar -xOzf "dist/$asset.tar.gz" honk-core | cmp - "dist/$asset"
+cd dist
+sha256sum "$asset" "$asset.tar.gz" > "$asset.sha256"
+wc -c "$asset" "$asset.tar.gz"
