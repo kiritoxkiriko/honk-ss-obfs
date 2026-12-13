@@ -189,6 +189,17 @@ pub struct ShadowsocksConfig {
     pub plugin_opts: Option<String>,
 }
 
+impl ShadowsocksConfig {
+    pub fn simple_obfs_options(&self) -> Option<&str> {
+        match self.plugin.as_deref() {
+            Some("simple-obfs" | "obfs-local") => {
+                Some(self.plugin_opts.as_deref().unwrap_or_default())
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Socks5Config {
     pub username: Option<String>,
@@ -474,6 +485,12 @@ impl OutboundConfig {
         ]
         .map(identity_field)
         .join("|");
+        if let Self::Shadowsocks(config) = self
+            && let Some(options) = config.simple_obfs_options()
+        {
+            fingerprint.push_str("|simple-obfs:");
+            fingerprint.push_str(&identity_field(options));
+        }
         if let Some(headers) = transport
             .map(|transport| &transport.ws_headers)
             .filter(|headers| !headers.is_empty())

@@ -853,3 +853,97 @@ async fn shared_source_dispatch_builds_a_shadowsocks_association() {
         .unwrap();
     assert!(n > b"hi".len());
 }
+
+#[tokio::test]
+async fn simple_obfs_http_echo() {
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let peer = tokio::spawn(async move {
+        let (mut server, _) = listener.accept().await.unwrap();
+        let mut request = vec![];
+        while !request.ends_with(b"\r\n\r\n") {
+            assert!(request.len() < 1024);
+            request.push(server.read_u8().await.unwrap());
+        }
+        let request = String::from_utf8(request).unwrap();
+        assert!(request.starts_with("GET / HTTP/1.1\r\n"));
+        assert!(request.contains(&format!("Host: example.test:{}\r\n", addr.port())));
+        assert!(request.contains("Content-Length: 16\r\n"));
+        server
+            .write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
+            .await
+            .unwrap();
+        mock_legacy_tcp_server(server, &TCP_TARGET_HEADER).await;
+    });
+    let mut node = Node {
+        address: addr.ip().to_string(),
+        port: addr.port(),
+        outbound: honk_config::node::OutboundConfig::Shadowsocks(
+            honk_config::node::ShadowsocksConfig {
+                password: Some("test-password".into()),
+                ..Default::default()
+            },
+        ),
+        ..Default::default()
+    };
+    let plain = node.derive_id();
+    let cfg = node.shadowsocks_mut().unwrap();
+    cfg.plugin = Some("obfs-local".into());
+    cfg.plugin_opts = Some("obfs=http;obfs-host=example.test".into());
+    let id = node.derive_id();
+    assert_ne!(plain, id);
+    node.shadowsocks_mut().unwrap().plugin = Some("simple-obfs".into());
+    assert_eq!(id, node.derive_id());
+    let mut stream = ShadowsocksHandler::new()
+        .dial(
+            &node,
+            TCP_TARGET.parse().unwrap(),
+            None,
+            std::time::Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+    assert_legacy_bulk_echo(&mut stream.stream).await;
+    drop(stream);
+    peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn simple_obfs_fragmented_upgrade_and_coalesced_payload() {
+    use tokio::io::AsyncReadExt;
+    let (a, mut b) = tokio::io::duplex(5);
+    let mut client = obfs::wrap(a, "example.test".into());
+    tokio::spawn(async move {
+        b.write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\nbody")
+            .await
+            .unwrap();
+    });
+    let mut output = [0; 4];
+    client.read_exact(&mut output).await.unwrap();
+    assert_eq!(&output, b"body");
+}
+
+#[tokio::test]
+async fn simple_obfs_invalid_headers_and_options() {
+    use tokio::io::AsyncReadExt;
+    for invalid in [
+        "obfs=tls",
+        "obfs=http;obfs-host=x\r\nInjected: y",
+        "obfs=http;obfs-host=",
+        "obfs=http;obfs=tls",
+    ] {
+        assert!(obfs::authority(invalid, 80).is_err());
+    }
+    for response in [
+        b"HTTP/1.1 403 Forbidden\r\n\r\n".to_vec(),
+        vec![b'X'; 8192],
+        b"HTTP/1.1 101 ".to_vec(),
+    ] {
+        let (a, mut b) = tokio::io::duplex(9000);
+        let mut client = obfs::wrap(a, "example.test".into());
+        b.write_all(&response).await.unwrap();
+        drop(b);
+        assert!(client.read_u8().await.is_err());
+    }
+}
