@@ -4,7 +4,7 @@ mod fields;
 pub(super) mod options;
 mod xhttp;
 
-use honk_config::node::{Node, OutboundConfig};
+use honk_config::node::{Node, OutboundConfig, SimpleObfs};
 use honk_config::options::vocab::{optional_flow, packet_network, xhttp_stream_transport};
 use honk_config::types::NodeProtocol;
 use serde_yaml::Mapping;
@@ -315,10 +315,10 @@ fn apply_ss_plugin(
         return Ok(());
     }
     let plugin = yaml_text_alias(mapping, &["plugin"])?;
-    if !matches!(
-        plugin.as_deref(),
-        Some("obfs" | "simple-obfs" | "obfs-local")
-    ) {
+    if !plugin
+        .as_deref()
+        .is_some_and(|name| name == "obfs" || SimpleObfs::is_plugin(name))
+    {
         return Err("unsupported SS plugin");
     }
     let mut values = ["plugin-opts", "plugin_opts"]
@@ -354,7 +354,7 @@ fn apply_ss_plugin(
             .ok_or("invalid simple-obfs options")?
             .to_owned()
     };
-    honk_config::node::SimpleObfs::parse(&opts)?;
+    SimpleObfs::parse(&opts)?;
     config.plugin = Some("simple-obfs".into());
     config.plugin_opts = Some(opts);
     Ok(())

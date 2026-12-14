@@ -915,7 +915,7 @@ XHTTP 以外，未知查询 key 会被忽略，因此拼错 key 名不会报错�
 
 明文 `method:password` userinfo 中的方法本身可以是 Base64，例如 `ss://YWVzLTEyOC1nY20=:password@host:port`。无法得到方法和密码的 userinfo 会整体作为密码，方法回退到 `aes-128-gcm`。
 
-SS 分享链接支持 `plugin=simple-obfs%3Bobfs%3Dhttp%3Bobfs-host%3Dexample.org`、别名 `obfs-local` 及独立的 `plugin-opts` 或 `plugin_opts`。可选 `obfs=http` 或 `obfs=tls`，默认使用 `obfs-host=cloudfront.net`。HTTP 支持 `http-method`（默认 `GET`）和 `obfs-uri`（默认 `/`）。TLS 模式只做封装，不提供证书认证。UDP 保持原样，无需运行外部插件。
+SS 分享链接支持 `plugin=simple-obfs%3Bobfs%3Dhttp%3Bobfs-host%3Dexample.org`、别名 `obfs-local` 及独立的 `plugin-opts` 或 `plugin_opts`。可选 `obfs=http` 或 `obfs=tls`，默认使用 `obfs-host=cloudfront.net`。HTTP 支持 `http-method`（默认 `GET`）和 `obfs-uri`（默认 `/`）。TLS 模式只做封装，不提供证书认证。UDP 保持原样，无需运行外部插件。 兼容 dae 的插件名 `simpleobfs` 及参数别名 `mode`, `host`, `obfs-path`, `path`。
 
 SOCKS5 只在链接同时带有用户名和密码时提供用户名/密码认证，两者各不得超过 255 字节。
 

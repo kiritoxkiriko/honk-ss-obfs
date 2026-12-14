@@ -325,6 +325,7 @@ fn simple_obfs_options_distinguish_nodes_on_one_endpoint() {
         .derive_id()
     };
     let http = parse("obfs-local%3Bobfs%3Dhttp");
+    assert_eq!(http, parse("SimpleObfs%3Bobfs%3Dhttp"));
     assert_eq!(http, parse("simple-obfs&plugin_opts=obfs%3Dhttp"));
     assert_ne!(http, parse("simple-obfs%3Bobfs%3Dtls"));
     assert_ne!(

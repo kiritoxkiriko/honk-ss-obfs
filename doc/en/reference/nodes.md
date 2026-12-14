@@ -929,7 +929,7 @@ Outside XHTTP, unknown query keys are ignored, so a misspelled key produces no e
 
 In plain `method:password` userinfo the method may itself be Base64, such as `ss://YWVzLTEyOC1nY20=:password@host:port`. Userinfo that yields no method and password becomes the whole password, and the method falls back to `aes-128-gcm`.
 
-SS links accept `plugin=simple-obfs%3Bobfs%3Dhttp%3Bobfs-host%3Dexample.org`, the alias `obfs-local`, and separate `plugin-opts` or `plugin_opts`. Choose `obfs=http` or `obfs=tls`. Both default to `obfs-host=cloudfront.net`. HTTP also accepts `http-method` (default `GET`) and `obfs-uri` (default `/`). TLS mode provides framing only, without certificate authentication. UDP is unchanged. No external plugin runs.
+SS links accept `plugin=simple-obfs%3Bobfs%3Dhttp%3Bobfs-host%3Dexample.org`, the alias `obfs-local`, and separate `plugin-opts` or `plugin_opts`. Choose `obfs=http` or `obfs=tls`. Both default to `obfs-host=cloudfront.net`. HTTP also accepts `http-method` (default `GET`) and `obfs-uri` (default `/`). TLS mode provides framing only, without certificate authentication. UDP is unchanged. No external plugin runs. For compatibility with dae, Honk accepts the plugin name `simpleobfs` and the aliases `mode`, `host`, `obfs-path`, `path`.
 
 SOCKS5 offers username/password authentication only when the link has both; each must fit in 255 bytes.
 

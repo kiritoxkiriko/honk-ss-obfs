@@ -156,6 +156,24 @@ mod tests {
         assert!(req.ends_with("\r\n\r\nabc"));
     }
 
+    #[tokio::test]
+    async fn simple_obfs_dae_aliases_and_ipv6() {
+        for (host, path) in [("2001:db8::1", "path"), ("[2001:db8::1]", "obfs-path")] {
+            let mode =
+                SimpleObfs::parse(&format!("mode=http;HOST={host};{path}=video?q=1")).unwrap();
+            let (a, mut b) = tokio::io::duplex(512);
+            let mut client = wrap(a, mode, 8080);
+            client.write_all(b"abc").await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut req = String::new();
+            b.read_to_string(&mut req).await.unwrap();
+            assert!(req.starts_with("GET /video?q=1 HTTP/1.1\r\nHost: [2001:db8::1]:8080\r\n"));
+        }
+        assert!(SimpleObfs::parse("mode=http;obfs=tls").is_err());
+        assert!(SimpleObfs::parse("mode=http;host=a;obfs-host=b").is_err());
+        assert!(SimpleObfs::parse("mode=http;path=a;obfs-uri=/b").is_err());
+    }
+
     fn reply() -> Vec<u8> {
         let mut reply = vec![22, 3, 1, 0, 91, 2];
         reply.resize(96, 0);

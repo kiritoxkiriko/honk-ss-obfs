@@ -193,7 +193,7 @@ pub struct ShadowsocksConfig {
 impl ShadowsocksConfig {
     pub fn simple_obfs_options(&self) -> Option<&str> {
         match self.plugin.as_deref() {
-            Some("simple-obfs" | "obfs-local") => {
+            Some(name) if super::SimpleObfs::is_plugin(name) => {
                 Some(self.plugin_opts.as_deref().unwrap_or_default())
             }
             _ => None,
