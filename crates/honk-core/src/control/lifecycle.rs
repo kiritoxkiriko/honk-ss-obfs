@@ -453,6 +453,21 @@ impl ControlPlane {
             self.configure_health_loop().await;
             self.open_epoch(epoch.as_mut().expect("startup epoch"))
                 .await?;
+            if let Ok(token) = std::env::var("HONK_READY_TOKEN") {
+                let config_hash = std::env::var("HONK_READY_CONFIG_HASH")
+                    .map_err(|_| anyhow::anyhow!("readiness config hash is missing"))?;
+                let api_enabled = std::env::var("HONK_READY_API_ENABLED")
+                    .map_err(|_| anyhow::anyhow!("readiness API state is missing"))?;
+                let api_listen = std::env::var("HONK_READY_API_LISTEN").unwrap_or_default();
+                let clash_api_listen = std::env::var("HONK_READY_CLASH_API_LISTEN").unwrap_or_default();
+                let clash_api_secret_set = std::env::var("HONK_READY_CLASH_API_SECRET_SET")
+                    .map_err(|_| anyhow::anyhow!("readiness Clash API state is missing"))?;
+                std::fs::create_dir_all("/var/run/honk")?;
+                std::fs::write(
+                    format!("/var/run/honk/core-ready-{token}"),
+                    format!("pid={}\ntoken={token}\nconfig_hash={config_hash}\napi_enabled={api_enabled}\napi_listen={api_listen}\nclash_api_listen={clash_api_listen}\nclash_api_secret_set={clash_api_secret_set}\n", std::process::id()),
+                )?;
+            }
             Ok::<(), anyhow::Error>(())
         }
         .await;

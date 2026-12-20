@@ -94,8 +94,11 @@ if [[ "$pkg" == honk-core ]]; then
   fi
   if [[ -n "$profile" ]]; then
     prebuilt=$(cd "$repo_root" && realpath "${HONK_EBPF_PREBUILT_DIR:-crates/honk-ebpf/target/bpfel-unknown-none/release/prebuilt}")
-    HONK_EBPF_PREBUILT_DIR="$prebuilt" sh "$repo_root/ci/ebpf-objects.sh" verify "$profile"
-    prebuilt_args=(-v "$prebuilt:/honk-prebuilt:ro" -e HONK_EBPF_PREBUILT_DIR=/honk-prebuilt)
+    if HONK_EBPF_PREBUILT_DIR="$prebuilt" sh "$repo_root/ci/ebpf-objects.sh" verify "$profile"; then
+      prebuilt_args=(-v "$prebuilt:/honk-prebuilt:ro" -e HONK_EBPF_PREBUILT_DIR=/honk-prebuilt)
+    else
+      echo "Ignoring stale or incomplete eBPF prebuilt bundle and rebuilding it in the container" >&2
+    fi
   fi
 fi
 

@@ -293,6 +293,8 @@ pub enum AdminCommand {
 
 #[derive(clap::Subcommand, Debug)]
 pub enum ConfigCommand {
+    /// Validate a dae source tree without starting the runtime
+    Validate,
     /// Write the active revision as one dae file, listener secrets included
     Export {
         /// New file to write; an existing one is refused
@@ -317,7 +319,7 @@ pub struct Cli {
     pub command: Option<ClashCommand>,
 
     /// Path to configuration file
-    #[arg(short, long, default_value = "/etc/honk/config.dae")]
+    #[arg(short, long, default_value = "/etc/honk/config.dae", global = true)]
     pub config: PathBuf,
 
     /// Append operational logs to this path, overriding `global.log_file`
@@ -405,6 +407,33 @@ pub async fn handle_clash_command(cli: &Cli) -> anyhow::Result<()> {
         }
     };
     match cmd {
+        #[cfg(feature = "native-api")]
+        ClashCommand::Config {
+            action: ConfigCommand::Validate,
+        } => {
+            anyhow::ensure!(
+                cli.store == ConfigStore::File,
+                "configuration validation requires file mode"
+            );
+            let config = Config::from_file(cli.config.to_str().unwrap())?;
+            config.validate()?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": true,
+                    "message": "configuration_valid",
+                    "diagnostics": [],
+                    "runtime": {
+                        "native_api_enabled": config.experimental.native_api.enabled,
+                        "native_api_listen": config.experimental.native_api.listen,
+                        "clash_api_listen": config.experimental.clash_api.external_controller,
+                        "clash_api_secret_set": !config.experimental.clash_api.secret.is_empty(),
+                        "lan_interfaces": config.global.lan_interface,
+                        "nfqueue_enable": config.global.nfqueue_enable,
+                    }
+                })
+            );
+        }
         ClashCommand::Config { .. } => anyhow::bail!("config export needs the native-api feature"),
         ClashCommand::Admin {
             action: AdminCommand::Reset,

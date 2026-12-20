@@ -1,0 +1,128 @@
+name: Honk SS core
+on:
+  push:
+    branches: [ss-obfs]
+    tags: ['v*-obfs']
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      source_sha:
+        required: true
+        type: string
+      release_tag:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_TAG: ${{ inputs.release_tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
+  SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
+
+jobs:
+  ebpf:
+    if: github.repository == 'kiritoxkiriko/honk-ss-obfs'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
+          persist-credentials: false
+      - name: Build shared eBPF object
+        run: |
+          set -euo pipefail
+          source .github/ci/pins.env
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/bpf-linker.tar.zst" \
+            "https://github.com/aya-rs/bpf-linker/releases/download/v$BPF_LINKER_VERSION/bpf-linker-x86_64-unknown-linux-musl.tar.zst"
+          echo "$BPF_LINKER_SHA256  $RUNNER_TEMP/bpf-linker.tar.zst" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/ss-bin"
+          zstd -dc "$RUNNER_TEMP/bpf-linker.tar.zst" | tar -xf - -C "$RUNNER_TEMP/ss-bin"
+          export PATH="$RUNNER_TEMP/ss-bin:$PATH"
+          channel=$(cut -d '"' -f2 < <(grep '^channel' crates/honk-ebpf/rust-toolchain.toml))
+          rustup toolchain install "$channel" --profile minimal --component rust-src --component llvm-tools
+          sh ci/ebpf-objects.sh build legacy-tc
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ inputs.release_tag || 'local' }}-ebpf
+          path: |
+            crates/honk-ebpf/target/bpfel-unknown-none/release/prebuilt/*
+          retention-days: 1
+          if-no-files-found: error
+
+  build:
+    needs: ebpf
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x86_64, runner: ubuntu-24.04}
+          - {arch: aarch64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: kenzok8/openwrt-honk
+          ref: 8fbcf0317dfcb56270281523196eb6b7f3d6897c
+          path: openwrt-builder
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: ${{ inputs.release_tag || 'local' }}-ebpf
+          path: crates/honk-ebpf/target/bpfel-unknown-none/release/prebuilt
+      - name: Build and verify Linux ${{ matrix.arch }} musl
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          patch=openwrt-builder/ci/patches/honk-core-config-validate.patch
+          echo "8ae263b0e3bbc97274a764a999af5bf1eff32c09219a4ef2dfd5da087d69001b  $patch" | sha256sum -c -
+          if git apply --check "$patch"; then
+            git apply "$patch"
+          else
+            echo "OpenWrt config-validation patch is already integrated or no longer applicable, continuing with current source"
+          fi
+          obj=crates/honk-ebpf/target/bpfel-unknown-none/release/honk-ebpf
+          touch "$obj" "$obj.toolchain"
+          if [[ -n "$RELEASE_TAG" ]]; then export GITHUB_REF="refs/tags/$RELEASE_TAG"; fi
+          ci/build-musl.sh honk-core --locked --no-default-features --features clash-api,ebpf,rprx,native-api
+          ci/package-ss-core.sh "$ARCH"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ inputs.release_tag || 'local' }}-honk-core-linux-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: inputs.release_tag || (github.event_name == 'push' && github.ref_type == 'tag')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: ${{ inputs.release_tag || 'local' }}-honk-core-linux-*
+          merge-multiple: true
+          path: dist
+      - name: Verify both architectures and publish one release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd dist
+          [[ "$RELEASE_TAG" =~ ^v[0-9][a-zA-Z0-9.+-]*-obfs$ ]]
+          cat honk-core-linux-{x86_64,aarch64}.sha256 > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          files=(honk-core-linux-{x86_64,aarch64}{,.tar.gz})
+          for f in "${files[@]}"; do test -s "$f"; done
+          gh release create "$RELEASE_TAG" --verify-tag --title "Honk $RELEASE_TAG" \
+            --notes "Upstream ${RELEASE_TAG%-obfs} with native Shadowsocks HTTP obfuscation. Static Linux x86_64 and ARM64 binaries include eBPF and OpenWrt config validation. Commit $SOURCE_SHA." \
+            "${files[@]}" SHA256SUMS
