@@ -27,9 +27,9 @@
 
 mod aead2022;
 mod datagram;
-mod obfs;
 #[cfg(target_os = "linux")]
 mod gro;
+mod obfs;
 mod stream;
 
 use crate::proxy::{PacketSend, PacketSlots, RecvUdpFuture, SendUdpFuture};

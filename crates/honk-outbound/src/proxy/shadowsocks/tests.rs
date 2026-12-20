@@ -917,7 +917,6 @@ async fn network_policy_refuses_shadowsocks_udp() {
     assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
-
 #[tokio::test]
 async fn simple_obfs_http_echo() {
     use tokio::io::AsyncReadExt;
