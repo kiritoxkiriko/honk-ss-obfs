@@ -456,8 +456,7 @@ async fn concurrent_overflow_flush_preserves_stream_order() {
         })
         .collect();
 
-    let mut observed = Vec::with_capacity(EVENTS);
-    while observed.len() != EVENTS {
+    for sequence in 0..EVENTS {
         session.flush_overflow(sid);
         let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
@@ -465,7 +464,7 @@ async fn concurrent_overflow_flush_preserves_stream_order() {
             .expect("ordered overflow channel closed");
         match event {
             StreamEvent::Data(data) => {
-                observed.push(u16::from_be_bytes(data[..].try_into().unwrap()) as usize);
+                assert_eq!(data, (sequence as u16).to_be_bytes().to_vec());
             }
             StreamEvent::Fin | StreamEvent::Error(_) => {
                 panic!("unexpected terminal event")
@@ -477,7 +476,6 @@ async fn concurrent_overflow_flush_preserves_stream_order() {
         kicker.await.unwrap();
     }
 
-    assert_eq!(observed, (0..EVENTS).collect::<Vec<_>>());
     let overflow = session.overflow.lock();
     assert_eq!(overflow.usage(), OverflowUsage::default());
     assert!(!overflow.flushing.contains(&sid));
@@ -502,6 +500,7 @@ async fn overflow_preserves_data_before_fin() {
         session.dispatch_data(sid, vec![1]).await;
     }
     session.dispatch_data(sid, vec![9]).await;
+    assert!(session.overflow_has(sid));
     session.dispatch_fin(sid).await;
 
     let mut payload = vec![0; STREAM_QUEUE_CAP + 1];
@@ -551,6 +550,16 @@ async fn stale_remote_fin_after_overflow_kill_is_reset() {
         .expect("stale FIN read")
         .unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+    assert_eq!(
+        crate::fault::local_refusal(&error),
+        Some(crate::fault::LocalRefusal::SlowConsumerHol)
+    );
+    assert!(!crate::proxy::io_node_failure(&error));
+    assert_eq!(
+        crate::group::ScoreOutcome::from_io_error(&error),
+        crate::group::ScoreOutcome::Rejected
+    );
+    assert!(crate::proxy::io_packet_rejection(&error).is_none());
     assert!(!session.killed_streams.lock().unwrap().contains(&sid));
     session.close();
 }

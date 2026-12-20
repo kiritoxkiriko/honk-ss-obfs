@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpStream;
 
-use super::stream::start;
+use super::stream::{start, start_plain};
 use super::{CMD_TCP, VLessHandler};
 use crate::proxy::{AsyncReadWrite, ProxyStream, TunnelDialOptions, TunnelUnsupported};
 
@@ -29,39 +29,39 @@ impl VLessHandler {
                 crate::proxy::transport::wrap_transport(node, tcp, connect_timeout).await?;
             return start_boxed(encryption, stream, &header, vision).await;
         }
-        if encryption.is_none()
-            && vision.is_some()
-            && matches!(vless.transport.transport.as_str(), "" | "tcp")
-        {
-            let stream: Box<dyn AsyncReadWrite> =
-                match crate::proxy::transport::maybe_tls_wrap_concrete(node, tcp, connect_timeout)
-                    .await?
-                {
-                    crate::proxy::transport::MaybeTls::Tls(tls) => {
-                        if tls.ssl().version2() != Some(boring::ssl::SslVersion::TLS1_3) {
-                            anyhow::bail!("VLESS Vision requires negotiated TLS 1.3");
-                        }
-                        start(tls, &header, vision).await?
+        if encryption.is_none() && matches!(vless.transport.transport.as_str(), "" | "tcp") {
+            use crate::proxy::transport::{MaybeTls, maybe_tls_wrap_concrete};
+            let transport = maybe_tls_wrap_concrete(node, tcp, connect_timeout).await?;
+            // Keep the concrete reader visible through the admission owner.
+            if vision.is_none() {
+                use crate::proxy::RuntimeOwnedIo;
+                let result = match transport {
+                    MaybeTls::Tls(tls) => {
+                        let stream = RuntimeOwnedIo::new(crate::tls::BatchRead::relay(tls), permit);
+                        start_plain(stream, &header).await
                     }
-                    crate::proxy::transport::MaybeTls::Plain(_) => {
-                        anyhow::bail!("unencrypted VLESS Vision requires TLS or REALITY");
+                    MaybeTls::Plain(tcp) => {
+                        start_plain(RuntimeOwnedIo::new(tcp, permit), &header).await
                     }
                 };
+                return Ok(result?);
+            }
+            let MaybeTls::Tls(tls) = transport else {
+                anyhow::bail!("unencrypted VLESS Vision requires TLS or REALITY");
+            };
+            if tls.ssl().version2() != Some(boring::ssl::SslVersion::TLS1_3) {
+                anyhow::bail!("VLESS Vision requires negotiated TLS 1.3");
+            }
+            let stream = start(tls, &header, vision).await?;
             return Ok(match permit {
-                Some(permit) => Box::new(crate::proxy::RuntimeOwnedIo {
-                    inner: stream,
-                    _owner: permit,
-                }),
+                Some(permit) => Box::new(crate::proxy::RuntimeOwnedIo::new(stream, permit)),
                 None => stream,
             });
         }
 
         let stream = crate::proxy::transport::maybe_tls_wrap(node, tcp, connect_timeout).await?;
         let stream: Box<dyn AsyncReadWrite> = match permit {
-            Some(permit) => Box::new(crate::proxy::RuntimeOwnedIo {
-                inner: stream,
-                _owner: permit,
-            }),
+            Some(permit) => Box::new(crate::proxy::RuntimeOwnedIo::new(stream, permit)),
             None => stream,
         };
         let stream = crate::proxy::transport::wrap_after_tls(node, stream).await?;
@@ -85,14 +85,13 @@ impl VLessHandler {
             target_domain,
             vless.wire_flow(),
         )?;
-        let operation = self.dial_carrier(node, uuid, header, tcp, connect_timeout, None);
-        let stream =
-            crate::runtime::flow_observation::request_write(std::pin::pin!(operation)).await?;
-        Ok(ProxyStream {
-            stream,
-            target_addr: target,
-            target_domain: target_domain.map(str::to_string),
-        })
+        let stream = self
+            .dial_carrier(node, uuid, header, tcp, connect_timeout, None)
+            .await?;
+        crate::runtime::flow_observation::milestone(
+            crate::runtime::flow_observation::Milestone::TargetRequestSent,
+        );
+        Ok(ProxyStream::new(stream, target, target_domain))
     }
 
     /// Vision needs this hop's own TLS socket. Tunnels refuse VLESS Encryption and TCP mux
@@ -117,11 +116,7 @@ impl VLessHandler {
         }
         let stream =
             Self::start_tunneled(node, carrier, CMD_TCP, target, target_domain, options).await?;
-        Ok(ProxyStream {
-            stream,
-            target_addr: target,
-            target_domain: target_domain.map(str::to_string),
-        })
+        Ok(ProxyStream::new(stream, target, target_domain))
     }
 
     /// Sends a plain VLESS request with `command` over a tunneled `carrier`.
@@ -143,8 +138,11 @@ impl VLessHandler {
             vless.wire_flow(),
         )?;
         let stream = crate::proxy::transport::wrap_tunnel(node, carrier, options).await?;
-        let operation = start(stream, &header, None);
-        Ok(crate::runtime::flow_observation::request_write(std::pin::pin!(operation)).await?)
+        let stream = start(stream, &header, None).await?;
+        crate::runtime::flow_observation::milestone(
+            crate::runtime::flow_observation::Milestone::TargetRequestSent,
+        );
+        Ok(stream)
     }
 
     pub(super) async fn prepare_retained_carrier(
@@ -208,14 +206,7 @@ impl VLessHandler {
         let (stream, preparation) = self
             .prepare_retained_carrier(runtime, uuid, header, connect_timeout)
             .await?;
-        Ok((
-            ProxyStream {
-                stream,
-                target_addr: target,
-                target_domain: target_domain.map(str::to_string),
-            },
-            preparation,
-        ))
+        Ok((ProxyStream::new(stream, target, target_domain), preparation))
     }
 
     pub(super) async fn prepare_retained_mux_carrier(

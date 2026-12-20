@@ -74,12 +74,6 @@ impl std::os::fd::AsFd for ObservedTcp {
     }
 }
 
-impl std::os::fd::AsRawFd for ObservedTcp {
-    fn as_raw_fd(&self) -> std::os::fd::RawFd {
-        std::os::fd::AsRawFd::as_raw_fd(&self.inner)
-    }
-}
-
 impl ObservedTcp {
     pub(crate) fn new(inner: TcpStream) -> Self {
         let pressure = TcpPressure::new(&inner);
@@ -90,20 +84,21 @@ impl ObservedTcp {
         }
     }
 
+    pub(crate) fn peer_addr(&self) -> Option<std::net::SocketAddr> {
+        self.inner.peer_addr().ok()
+    }
+
     pub(crate) fn activate(&mut self) {
         self.active = true;
         self.pressure.observe(&self.inner);
     }
 
     fn observe(&mut self) {
-        if self.active {
-            self.pressure.observe(&self.inner);
-        }
+        self.raw_parts().1.observe();
     }
 
     /// Lends the socket to a relay that bypasses this wrapper's I/O while
     /// keeping its pressure sampler attached to the same carrier.
-    #[cfg(feature = "rprx")]
     pub(crate) fn raw_parts(&mut self) -> (&TcpStream, RawObserver<'_>) {
         let Self {
             inner,
@@ -122,14 +117,12 @@ impl ObservedTcp {
 }
 
 /// Pressure sampling for I/O performed directly on a lent [`ObservedTcp`] socket.
-#[cfg(feature = "rprx")]
 pub struct RawObserver<'a> {
     socket: &'a TcpStream,
     pressure: &'a mut TcpPressure,
     active: bool,
 }
 
-#[cfg(feature = "rprx")]
 impl RawObserver<'_> {
     /// Call after the lent socket made progress; sampling keeps its one-second gate.
     pub fn observe(&mut self) {
@@ -199,6 +192,8 @@ fn unknown_sample(at: Instant) -> CarrierSample {
     CarrierSample {
         at,
         rtt: None,
+        snd_mss: None,
+        advmss: None,
         acknowledged: None,
         transmitted: None,
         lost: None,
@@ -213,6 +208,11 @@ fn unknown_sample(at: Instant) -> CarrierSample {
 #[cfg(not(target_os = "linux"))]
 fn read_sample(_socket: &TcpStream, at: Instant) -> CarrierSample {
     unknown_sample(at)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn established_rtt(socket: &TcpStream) -> Option<Duration> {
+    read_sample(socket, Instant::now()).rtt
 }
 
 #[cfg(target_os = "linux")]
@@ -248,7 +248,7 @@ fn sample_from_info(info: &libc::tcp_info, length: usize, at: Instant) -> Carrie
             (length
                 >= std::mem::offset_of!(libc::tcp_info, $field)
                     + std::mem::size_of_val(&info.$field))
-            .then_some(u64::from(info.$field))
+            .then_some(info.$field)
         };
     }
     // Linux TCP_ESTABLISHED is 1; libc does not export the state enum.
@@ -258,12 +258,15 @@ fn sample_from_info(info: &libc::tcp_info, length: usize, at: Instant) -> Carrie
     }
     CarrierSample {
         at,
+        snd_mss: field!(tcpi_snd_mss),
+        advmss: field!(tcpi_advmss),
         rtt: field!(tcpi_rtt)
+            .map(u64::from)
             .filter(|rtt| *rtt > 0)
             .map(Duration::from_micros),
         acknowledged: field!(tcpi_bytes_acked),
-        transmitted: field!(tcpi_data_segs_out),
-        lost: field!(tcpi_total_retrans),
+        transmitted: field!(tcpi_data_segs_out).map(u64::from),
+        lost: field!(tcpi_total_retrans).map(u64::from),
         lost_bytes: field!(tcpi_bytes_retrans),
         tx_bytes: field!(tcpi_bytes_sent),
         rx_bytes: field!(tcpi_bytes_received),

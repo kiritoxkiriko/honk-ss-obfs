@@ -3,6 +3,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
@@ -103,9 +104,10 @@ pub(super) struct PendingUdpVerdicts {
     scheduled_cleanups: Mutex<HashSet<CleanupRequest>>,
     cleanup_drainer: tokio::sync::Mutex<()>,
     admission: AdmissionGate,
+    active_cleanups: AtomicUsize,
     empty: Notify,
     commits: commit::CommitPump,
-    ebpf: Arc<RwLock<Box<dyn EbpfBackend>>>,
+    ebpf: Arc<RwLock<Box<dyn crate::ebpf::PolicyBackend>>>,
     endpoints: Arc<UdpEndpointPool>,
     stats: Arc<StatsManager>,
     fatal: mpsc::Sender<PendingUdpFatal>,
@@ -113,7 +115,7 @@ pub(super) struct PendingUdpVerdicts {
 
 impl PendingUdpVerdicts {
     pub(super) fn new(
-        ebpf: Arc<RwLock<Box<dyn EbpfBackend>>>,
+        ebpf: Arc<RwLock<Box<dyn crate::ebpf::PolicyBackend>>>,
         endpoints: Arc<UdpEndpointPool>,
         stats: Arc<StatsManager>,
     ) -> (Self, mpsc::Receiver<PendingUdpFatal>) {
@@ -125,6 +127,7 @@ impl PendingUdpVerdicts {
                 scheduled_cleanups: Mutex::new(HashSet::new()),
                 cleanup_drainer: tokio::sync::Mutex::new(()),
                 admission: AdmissionGate::new(),
+                active_cleanups: AtomicUsize::new(0),
                 empty: Notify::new(),
                 commits: commit::CommitPump::new(),
                 ebpf,
@@ -138,6 +141,7 @@ impl PendingUdpVerdicts {
 
     pub(super) fn identity_for_lease(lease: &UdpInitLease) -> PendingUdpIdentity {
         PendingUdpIdentity::new(
+            lease.scope(),
             FlowKey::new(lease.client_addr(), lease.original_dst()),
             lease.owner(),
             lease.generation(),

@@ -1,4 +1,6 @@
 mod drain;
+#[cfg(target_os = "linux")]
+mod remote;
 
 use super::*;
 use std::io::{self, ErrorKind};
@@ -10,6 +12,292 @@ use std::sync::{
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadBuf};
+
+fn ss_node() -> honk_config::node::Node {
+    use honk_config::node::{Node, OutboundConfig, ShadowsocksConfig};
+    Node {
+        name: "relay-ss".into(),
+        host: "127.0.0.1".into(),
+        port: 8388,
+        outbound: OutboundConfig::Shadowsocks(ShadowsocksConfig {
+            encryption: Some("aes-128-gcm".into()),
+            password: Some("a2-test".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+async fn ss_response(wire: &[u8]) -> (honk_outbound::ProxyStream, TcpStream) {
+    use honk_outbound::proxy::{TcpOutbound, shadowsocks::ShadowsocksHandler};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (client, server) = tokio::join!(TcpStream::connect(addr), listener.accept());
+    let (mut peer, _) = server.unwrap();
+    let proxy = ShadowsocksHandler::new()
+        .dial_with_tcp(
+            &ss_node(),
+            addr,
+            None,
+            client.unwrap(),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    peer.write_all(wire).await.unwrap();
+    peer.shutdown().await.unwrap();
+    (proxy, peer)
+}
+
+fn ss_record(plain: &[u8]) -> Vec<u8> {
+    use aes_gcm::{Aes128Gcm, KeyInit, Nonce, aead::Aead};
+    use md5::{Digest, Md5};
+    let salt = [12u8; 16];
+    let mut key = [0; 16];
+    hkdf::Hkdf::<sha1::Sha1>::new(Some(&salt), &Md5::digest(b"a2-test"))
+        .expand(b"ss-subkey", &mut key)
+        .unwrap();
+    let cipher = Aes128Gcm::new_from_slice(&key).unwrap();
+    let mut wire = salt.to_vec();
+    let mut nonce = [0; 12];
+    wire.extend(
+        cipher
+            .encrypt(
+                &Nonce::from(nonce),
+                u16::try_from(plain.len()).unwrap().to_be_bytes().as_slice(),
+            )
+            .unwrap(),
+    );
+    nonce[0] = 1;
+    wire.extend(cipher.encrypt(&Nonce::from(nonce), plain).unwrap());
+    wire
+}
+
+struct StagingSink {
+    start: usize,
+    same_slice: bool,
+    received: Vec<u8>,
+    limit: usize,
+    gate: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+impl AsyncRead for StagingSink {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for StagingSink {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.same_slice &= buf.as_ptr() as usize == self.start + self.received.len();
+        if let Some(gate) = &mut self.gate {
+            std::task::ready!(Pin::new(gate).poll(cx)).unwrap();
+            self.gate = None;
+        }
+        let n = buf.len().min(self.limit);
+        self.received.extend_from_slice(&buf[..n]);
+        Poll::Ready(Ok(n))
+    }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn buffered_ss_downlink_uses_staging_slice() {
+    use honk_outbound::proxy::RuntimeOwnedIo;
+    use tokio::io::AsyncBufReadExt;
+    let plain: Vec<u8> = (0..143).collect();
+    let wire = ss_record(&plain);
+    for buffered in [false, true] {
+        let (mut proxy, _peer) = ss_response(&wire).await;
+        let addr = proxy.target_addr;
+        let staged = proxy
+            .buffered_duplex_mut()
+            .unwrap()
+            .fill_buf()
+            .await
+            .unwrap();
+        assert_eq!(staged, plain);
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let mut sink = StagingSink {
+            start: staged.as_ptr() as usize,
+            same_slice: true,
+            received: vec![],
+            limit: 17,
+            gate: Some(gate),
+        };
+        if !buffered {
+            proxy = honk_outbound::ProxyStream::new(
+                Box::new(RuntimeOwnedIo::new(proxy.into_boxed_io(), ())),
+                addr,
+                None,
+            );
+        }
+        assert_eq!(proxy.buffered_duplex_mut().is_some(), buffered);
+        let seen = Arc::new(AtomicUsize::new(0));
+        let accepted = Arc::new(AtomicU64::new(0));
+        let rx = Arc::new(AtomicU64::new(0));
+        let tracker = Arc::new(crate::stats::OutboundTracker::default());
+        let progress = RelayProgress {
+            upload: Arc::default(),
+            download: rx.clone(),
+            outbound: Some(tracker.clone()),
+            first_response: Some(Arc::new({
+                let seen = seen.clone();
+                move || {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                }
+            })),
+            on_transfer: Some(Arc::new({
+                let accepted = accepted.clone();
+                move |up, n| {
+                    assert_eq!(up, 0);
+                    accepted.fetch_add(n, Ordering::Relaxed);
+                }
+            })),
+        };
+        DOWNLINK_COPY_ALLOCS.set(0);
+        {
+            let mut relay =
+                std::pin::pin!(relay_plain_proxy(&mut sink, proxy, addr, addr, progress));
+            for _ in 0..3 {
+                assert!(futures::poll!(relay.as_mut()).is_pending());
+                assert_eq!(
+                    (
+                        seen.load(Ordering::Relaxed),
+                        rx.load(Ordering::Relaxed),
+                        tracker.rx_bytes.load(Ordering::Relaxed),
+                        accepted.load(Ordering::Relaxed)
+                    ),
+                    (1, 143, 143, 0)
+                );
+            }
+            release.send(()).unwrap();
+            let stats = tokio::time::timeout(Duration::from_secs(2), relay)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!((stats.client_to_proxy, stats.proxy_to_client), (0, 143));
+        }
+        assert_eq!(sink.received, plain);
+        assert_eq!(
+            (
+                seen.load(Ordering::Relaxed),
+                rx.load(Ordering::Relaxed),
+                tracker.rx_bytes.load(Ordering::Relaxed),
+                accepted.load(Ordering::Relaxed)
+            ),
+            (1, 143, 143, 143)
+        );
+        let allocs = DOWNLINK_COPY_ALLOCS.get();
+        assert_eq!(
+            (allocs == 0, sink.same_slice),
+            (buffered, buffered),
+            "buffered downlink must write the staging slice without a copy buffer"
+        );
+    }
+}
+
+#[tokio::test]
+async fn buffered_ss_reports_write_zero_truncation_and_authentication_separately() {
+    for kind in [
+        ErrorKind::WriteZero,
+        ErrorKind::UnexpectedEof,
+        ErrorKind::InvalidData,
+    ] {
+        let mut wire = ss_record(b"answer");
+        match kind {
+            ErrorKind::UnexpectedEof => {
+                wire.pop();
+            }
+            ErrorKind::InvalidData => *wire.last_mut().unwrap() ^= 1,
+            _ => {}
+        }
+        let (proxy, _peer) = ss_response(&wire).await;
+        let addr = proxy.target_addr;
+        let progress = RelayProgress {
+            upload: Arc::default(),
+            download: Arc::default(),
+            outbound: None,
+            first_response: None,
+            on_transfer: None,
+        };
+        let sink = StagingSink {
+            start: 0,
+            same_slice: false,
+            received: vec![],
+            limit: 0,
+            gate: None,
+        };
+        let error = relay_plain_proxy(sink, proxy, addr, addr, progress)
+            .await
+            .unwrap_err();
+        let error = error.downcast_ref::<io::Error>().unwrap();
+        assert_eq!(error.kind(), kind);
+        assert_eq!(
+            error
+                .get_ref()
+                .is_some_and(|e| e.is::<honk_outbound::proxy::NodeFailure>()),
+            kind == ErrorKind::InvalidData
+        );
+    }
+}
+
+#[tokio::test]
+async fn cancelling_a_ready_client_write_does_not_consume_the_blocked_reply() {
+    let (proxy, _peer) = ss_response(&ss_record(b"unaccepted")).await;
+    let addr = proxy.target_addr;
+    let (release, gate) = tokio::sync::oneshot::channel();
+    let mut sink = StagingSink {
+        start: 0,
+        same_slice: false,
+        received: vec![],
+        limit: 17,
+        gate: Some(gate),
+    };
+    let download = Arc::new(AtomicU64::new(0));
+    let progress = RelayProgress {
+        upload: Arc::default(),
+        download: download.clone(),
+        outbound: None,
+        first_response: None,
+        on_transfer: Some(Arc::new(|_, _| {
+            panic!("cancelled write reported accepted bytes")
+        })),
+    };
+    {
+        let (future, abort) =
+            futures::future::abortable(relay_plain_proxy(&mut sink, proxy, addr, addr, progress));
+        let mut future = std::pin::pin!(future);
+        std::future::poll_fn(|cx| {
+            assert!(future.as_mut().poll(cx).is_pending());
+            if download.load(Ordering::Relaxed) > 0 {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+        release.send(()).unwrap();
+        abort.abort();
+        assert!(future.await.is_err());
+    }
+    assert_eq!(download.load(Ordering::Relaxed), 10);
+    assert!(sink.received.is_empty());
+}
 
 #[tokio::test]
 async fn copy_reports_response_while_client_blocked_and_progress_before_eof() {
@@ -24,8 +312,7 @@ async fn copy_reports_response_while_client_blocked_and_progress_before_eof() {
         let progress = RelayProgress {
             upload: Arc::new(AtomicU64::new(0)),
             download: Arc::new(AtomicU64::new(0)),
-            outbound_upload: None,
-            outbound_download: None,
+            outbound: None,
             first_response: Some(Arc::new({
                 let responses = responses.clone();
                 let response_ready = response_ready.clone();
@@ -97,6 +384,7 @@ enum FailurePoint {
     Shutdown,
 }
 
+#[derive(Debug)]
 struct FailAfter {
     inner: DuplexStream,
     remaining: usize,
@@ -269,8 +557,7 @@ async fn copy_errors_preserve_endpoint_origin_original_error_and_accepted_bytes(
                 let progress = RelayProgress {
                     upload: upload.clone(),
                     download: download.clone(),
-                    outbound_upload: None,
-                    outbound_download: None,
+                    outbound: None,
                     first_response: None,
                     on_transfer: Some(Arc::new({
                         let accepted = accepted.clone();
@@ -360,7 +647,7 @@ async fn copy_errors_preserve_endpoint_origin_original_error_and_accepted_bytes(
 
 #[tokio::test(start_paused = true)]
 async fn websocket_copy_drains_after_client_eof_but_not_after_client_error() {
-    use futures_util::StreamExt;
+    use futures::StreamExt;
     use honk_config::node::{Node, OutboundConfig, TrojanConfig};
     use honk_outbound::proxy::{TcpOutbound, TunnelDialOptions, trojan::TrojanHandler};
     use honk_outbound::runtime::NodeRuntime;
@@ -465,7 +752,12 @@ async fn websocket_copy_drains_after_client_eof_but_not_after_client_error() {
                 point: FailurePoint::Read,
                 error: Some(io::Error::from_raw_os_error(libc::ECONNRESET)),
             };
-            let relay = tokio::spawn(relay_tcp(relay_client, proxy.unwrap().stream, addr, addr));
+            let relay = tokio::spawn(relay_tcp(
+                relay_client,
+                proxy.unwrap().into_boxed_io(),
+                addr,
+                addr,
+            ));
             client.write_all(b"last").await.unwrap();
             reached.await.unwrap();
             let start = tokio::time::Instant::now();
@@ -522,4 +814,329 @@ async fn websocket_copy_drains_after_client_eof_but_not_after_client_error() {
         .await
         .expect("copy relay outlived the existing drain deadline");
     }
+}
+
+#[tokio::test]
+async fn buffered_ss_accounts_for_the_authenticated_reply_before_reset() {
+    use honk_outbound::proxy::{TcpOutbound, TunnelDialOptions, shadowsocks::ShadowsocksHandler};
+
+    let plain = b"server first";
+    let wire = ss_record(plain);
+    let (socket, mut peer) = tokio::io::duplex(256);
+    peer.write_all(&wire).await.unwrap();
+    let carrier = FailAfter {
+        inner: socket,
+        remaining: wire.len(),
+        point: FailurePoint::Read,
+        error: Some(io::Error::from_raw_os_error(libc::ECONNRESET)),
+    };
+    let mut node = ss_node();
+    node.id = node.derive_id();
+    let runtime = honk_outbound::runtime::NodeRuntime::try_ephemeral(&node).unwrap();
+    let addr = "192.0.2.1:443".parse().unwrap();
+    let mut proxy = ShadowsocksHandler::new()
+        .dial_over(
+            runtime,
+            Box::new(carrier),
+            addr,
+            None,
+            TunnelDialOptions::new(Duration::from_secs(2)),
+        )
+        .await
+        .unwrap();
+    assert!(proxy.buffered_duplex_mut().is_some());
+    let first = Arc::new(AtomicUsize::new(0));
+    let download = Arc::new(AtomicU64::new(0));
+    let accepted = Arc::new(AtomicU64::new(0));
+    let tracker = Arc::new(crate::stats::OutboundTracker::default());
+    let progress = RelayProgress {
+        upload: Arc::default(),
+        download: download.clone(),
+        outbound: Some(tracker.clone()),
+        first_response: Some(Arc::new({
+            let first = first.clone();
+            move || {
+                first.fetch_add(1, Ordering::Relaxed);
+            }
+        })),
+        on_transfer: Some(Arc::new({
+            let accepted = accepted.clone();
+            let first = first.clone();
+            move |up, down| {
+                assert_eq!(up, 0);
+                assert_eq!(first.load(Ordering::Relaxed), 1);
+                accepted.fetch_add(down, Ordering::Relaxed);
+            }
+        })),
+    };
+    let (client, mut reader) = tokio::io::duplex(64);
+    let err = relay_plain_proxy(client, proxy, addr, addr, progress)
+        .await
+        .unwrap_err();
+    assert!(!err.is::<ClientIoError>());
+    assert_eq!(
+        err.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+        Some(libc::ECONNRESET)
+    );
+    let mut got = Vec::new();
+    reader.read_to_end(&mut got).await.unwrap();
+    assert_eq!(got, plain);
+    let n = plain.len() as u64;
+    assert_eq!(
+        (
+            first.load(Ordering::Relaxed),
+            download.load(Ordering::Relaxed),
+            tracker.rx_bytes.load(Ordering::Relaxed),
+            accepted.load(Ordering::Relaxed)
+        ),
+        (1, n, n, n)
+    );
+}
+
+fn anytls_frame(wire: &mut Vec<u8>, cmd: u8, sid: u32, data: &[u8]) {
+    wire.push(cmd);
+    wire.extend_from_slice(&sid.to_be_bytes());
+    wire.extend_from_slice(&u16::try_from(data.len()).unwrap().to_be_bytes());
+    wire.extend_from_slice(data);
+}
+
+#[tokio::test]
+async fn blocked_anytls_downlink_counts_reads_without_copying() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (proxy, mut peer, addr, sid) = anytls_peer().await;
+        let bytes: Vec<u8> = (0..24001).map(|n| (n % 137) as u8).collect();
+        let mut wire = Vec::new();
+        anytls_frame(&mut wire, 2, sid, &bytes);
+        anytls_frame(&mut wire, 3, sid, &[]);
+        peer.write_all(&wire).await.unwrap();
+        peer.flush().await.unwrap();
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let mut sink = StagingSink {
+            start: 0,
+            same_slice: false,
+            received: Vec::new(),
+            limit: 101,
+            gate: Some(gate),
+        };
+        let observed = Arc::new(tokio::sync::Notify::new());
+        let accepted = Arc::new(AtomicU64::new(0));
+        let progress = RelayProgress {
+            upload: Arc::default(),
+            download: Arc::default(),
+            outbound: None,
+            first_response: Some(Arc::new({
+                let observed = observed.clone();
+                move || observed.notify_one()
+            })),
+            on_transfer: Some(Arc::new({
+                let accepted = accepted.clone();
+                move |_, n| {
+                    accepted.fetch_add(n, Ordering::Relaxed);
+                }
+            })),
+        };
+        DOWNLINK_COPY_ALLOCS.set(0);
+        let unblock = async {
+            observed.notified().await;
+            assert_eq!(
+                progress.download.load(Ordering::Relaxed),
+                bytes.len() as u64
+            );
+            assert_eq!(accepted.load(Ordering::Relaxed), 0);
+            release.send(()).unwrap();
+        };
+        let (stats, ()) = tokio::join!(
+            relay_plain_proxy(&mut sink, proxy, addr, addr, progress.clone()),
+            unblock
+        );
+        assert_eq!(stats.unwrap().proxy_to_client, bytes.len() as u64);
+        assert_eq!(sink.received, bytes);
+        assert_eq!(
+            progress.download.load(Ordering::Relaxed),
+            bytes.len() as u64
+        );
+        assert_eq!(accepted.load(Ordering::Relaxed), bytes.len() as u64);
+        assert_eq!(
+            DOWNLINK_COPY_ALLOCS.get(),
+            0,
+            "AnyTLS allocated a second relay buffer"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+async fn anytls_peer() -> (
+    honk_outbound::ProxyStream,
+    tokio_boring::SslStream<TcpStream>,
+    SocketAddr,
+    u32,
+) {
+    use honk_config::node::{AnyTlsConfig, OutboundConfig};
+    use honk_outbound::proxy::{TcpOutbound, anytls::AnyTlsHandler};
+    let deadline = Duration::from_secs(5);
+    let (listener, acceptor, node) = tls_listener(OutboundConfig::AnyTls(AnyTlsConfig {
+        password: Some("secret".into()),
+        ..Default::default()
+    }))
+    .await;
+    let addr = listener.local_addr().unwrap();
+    let accept = async {
+        let (tcp, _) = listener.accept().await.unwrap();
+        tokio_boring::accept(&acceptor, tcp).await.unwrap()
+    };
+    let (dial, mut peer) = tokio::join!(AnyTlsHandler.dial(&node, addr, None, deadline), accept);
+    let proxy = dial.unwrap();
+    peer.read_exact(&mut [0; 32]).await.unwrap();
+    let padding = peer.read_u16().await.unwrap();
+    peer.read_exact(&mut vec![0; usize::from(padding)])
+        .await
+        .unwrap();
+    let sid = loop {
+        let cmd = peer.read_u8().await.unwrap();
+        let sid = peer.read_u32().await.unwrap();
+        let n = peer.read_u16().await.unwrap();
+        peer.read_exact(&mut vec![0; usize::from(n)]).await.unwrap();
+        if cmd == 2 {
+            break sid;
+        }
+    };
+    (proxy, peer, addr, sid)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn anytls_reports_only_the_accepted_batch_prefix() {
+    use crate::control::netstack::tests::{TX_BATCHES, handshake, runtime};
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut proxy, mut peer, target, sid) = anytls_peer().await;
+        let now = std::time::Instant::now();
+        let (scope, owner, budget) = runtime(now);
+        let client = "10.0.0.2:40000".parse().unwrap();
+        let (mut flow, _) = handshake(&scope, now, client, 100);
+        let chunk = flow.tx_chunk_size().unwrap();
+        let mut wire = Vec::new();
+        for n in 0..4 {
+            anytls_frame(&mut wire, 2, sid, &vec![n; chunk]);
+        }
+        peer.write_all(&wire).await.unwrap();
+        peer.flush().await.unwrap();
+        // Synchronize on actual queue contents, not scheduler timing.
+        let stream = anytls_stream(&mut proxy).unwrap();
+        loop {
+            let ready = match stream
+                .poll_frame_batch(&mut Context::from_waker(std::task::Waker::noop()), 65536)
+            {
+                Poll::Ready(Ok(Some(frame))) => frame.batch_len() == 4 * chunk,
+                Poll::Pending => false,
+                _ => panic!("lost AnyTLS frames"),
+            };
+            if ready {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let reports = Arc::new(AtomicUsize::new(0));
+        let accepted = Arc::new(AtomicU64::new(0));
+        let progress = RelayProgress {
+            upload: Arc::default(),
+            download: Arc::default(),
+            outbound: None,
+            first_response: None,
+            on_transfer: Some(Arc::new({
+                let reports = reports.clone();
+                let accepted = accepted.clone();
+                move |_, n| {
+                    reports.fetch_add(1, Ordering::Relaxed);
+                    accepted.fetch_add(n, Ordering::Relaxed);
+                }
+            })),
+        };
+        {
+            TX_BATCHES.set(0);
+            let mut relay = std::pin::pin!(relay_tun_proxy(
+                &mut flow,
+                proxy,
+                client,
+                target,
+                progress.clone()
+            ));
+            assert!(futures::poll!(relay.as_mut()).is_pending());
+            assert_eq!(
+                progress.download.load(Ordering::Relaxed),
+                4 * chunk as u64,
+                "queued frames not offered together"
+            );
+            assert_eq!(accepted.load(Ordering::Relaxed), 8192);
+            assert_eq!(reports.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                TX_BATCHES.get(),
+                2,
+                "one accepted batch then a blocked retry"
+            );
+            assert!(futures::poll!(relay.as_mut()).is_pending());
+            assert_eq!(progress.download.load(Ordering::Relaxed), 4 * chunk as u64);
+            assert_eq!(reports.load(Ordering::Relaxed), 1);
+        }
+        scope.shutdown(true);
+        drop((flow, owner, scope));
+        assert_eq!(budget.used(), 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn one_psh_exchanges_two_funded_chunks() {
+    use crate::control::netstack::tests::{handshake, runtime};
+    use honk_netstack::TcpChunk;
+    fn chunk_addresses(
+        frame: &mut honk_outbound::proxy::anytls::Frame<'_>,
+        chunk: usize,
+    ) -> [*const u8; 2] {
+        let mut parts = frame.write_batch(chunk);
+        let ptrs = std::array::from_fn(|_| {
+            let Some(TcpChunk::Exchange(bytes, len)) = parts.next() else {
+                panic!("not exchangeable")
+            };
+            assert_eq!(len, chunk);
+            bytes.as_ptr()
+        });
+        assert!(parts.next().is_none());
+        ptrs
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut proxy, mut peer, _, sid) = anytls_peer().await;
+        let now = std::time::Instant::now();
+        let (scope, owner, budget) = runtime(now);
+        let (mut flow, _) = handshake(&scope, now, "10.0.0.2:40000".parse().unwrap(), 100);
+        let stream = anytls_stream(&mut proxy).unwrap();
+        let chunk = flow.tx_chunk_size().unwrap();
+        stream.set_tx_chunk_size(chunk);
+        let n = 2 * chunk;
+        let mut wire = Vec::new();
+        anytls_frame(&mut wire, 2, sid, &vec![39; n]);
+        peer.write_all(&wire).await.unwrap();
+        peer.flush().await.unwrap();
+        std::future::poll_fn(|cx| {
+            let mut frame = ready!(stream.poll_frame_batch(cx, n))?.unwrap();
+            let original = chunk_addresses(&mut frame, chunk);
+            let result = flow.poll_write_chunks(cx, frame.write_batch(chunk));
+            assert!(matches!(result, Poll::Ready(Ok((written, _))) if written == n));
+            let replaced = chunk_addresses(&mut frame, chunk);
+            for (before, after) in original.into_iter().zip(replaced) {
+                assert_ne!(before, after, "Tcb copied the frame");
+            }
+            frame.consume(n);
+            Poll::Ready(io::Result::Ok(()))
+        })
+        .await
+        .unwrap();
+        scope.shutdown(true);
+        drop((flow, owner, scope));
+        assert_eq!(budget.used(), 0);
+    })
+    .await
+    .unwrap();
 }

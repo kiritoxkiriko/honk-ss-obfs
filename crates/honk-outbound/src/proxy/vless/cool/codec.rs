@@ -124,15 +124,18 @@ pub(super) fn udp_frame(
     metadata_frame(metadata, Some(payload))
 }
 
-pub(super) struct IncomingFrame {
-    pub(super) metadata: Bytes,
+pub(super) struct IncomingFrame<M = Bytes> {
+    pub(super) metadata: M,
     pub(super) id: u16,
     pub(super) status: u8,
     pub(super) options: u8,
     pub(super) payload: Option<Bytes>,
 }
 
-pub(super) async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<IncomingFrame> {
+pub(super) async fn read_header<'a, R: AsyncRead + Unpin>(
+    reader: &mut R,
+    scratch: &'a mut [u8; MAX_METADATA],
+) -> io::Result<(IncomingFrame<&'a [u8]>, Option<usize>)> {
     let metadata_len = reader.read_u16().await? as usize;
     if !(4..=MAX_METADATA).contains(&metadata_len) {
         return Err(io::Error::new(
@@ -140,35 +143,48 @@ pub(super) async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Resu
             "Mux.Cool metadata length is outside 4..=512",
         ));
     }
-    let mut metadata = BytesMut::zeroed(metadata_len);
-    reader.read_exact(&mut metadata).await?;
+    let metadata = &mut scratch[..metadata_len];
+    reader.read_exact(metadata).await?;
     let id = u16::from_be_bytes([metadata[0], metadata[1]]);
     let status = metadata[2];
     let options = metadata[3];
-    let payload = if options & OPTION_DATA != 0 {
-        let payload_len = reader.read_u16().await? as usize;
-        let mut payload = BytesMut::zeroed(payload_len);
-        reader.read_exact(&mut payload).await?;
-        Some(payload.freeze())
+    let len = if options & OPTION_DATA != 0 {
+        Some(reader.read_u16().await? as usize)
     } else {
         None
     };
-    Ok(IncomingFrame {
-        metadata: metadata.freeze(),
-        id,
-        status,
-        options,
-        payload,
-    })
+    Ok((
+        IncomingFrame {
+            metadata,
+            id,
+            status,
+            options,
+            payload: None,
+        },
+        len,
+    ))
+}
+
+#[cfg(test)]
+pub(super) async fn read_frame<'a, R: AsyncRead + Unpin>(
+    reader: &mut R,
+    scratch: &'a mut [u8; MAX_METADATA],
+) -> io::Result<IncomingFrame<&'a [u8]>> {
+    let (mut frame, len) = read_header(reader, scratch).await?;
+    if let Some(len) = len {
+        frame.payload =
+            Some(crate::proxy::packet::frames::read_body(reader, len, "early eof").await?);
+    }
+    Ok(frame)
 }
 
 pub(super) fn parse_keep_peer(
     metadata: &[u8],
     fallback: SocketAddr,
-    expected_domain: Option<&str>,
-) -> io::Result<SocketAddr> {
+    expected_domain: crate::proxy::addr::ReplyDomain<'_>,
+) -> io::Result<Option<SocketAddr>> {
     if metadata.len() == 4 {
-        return Ok(fallback);
+        return Ok(Some(fallback));
     }
     if metadata.len() < 8 || metadata[4] != NETWORK_UDP {
         return Err(io::Error::new(
@@ -194,19 +210,25 @@ pub(super) fn parse_keep_peer(
         }
         ATYP_DOMAIN if metadata.len() >= 9 && metadata.len() == 9 + metadata[8] as usize => {
             let domain = &metadata[9..];
-            if !expected_domain
-                .is_some_and(|expected| domain.eq_ignore_ascii_case(expected.as_bytes()))
-            {
-                return Err(io::Error::new(
+            match expected_domain.peer(fallback, domain, port) {
+                Some(peer) => Ok(peer),
+                None if port != fallback.port()
+                    && expected_domain
+                        .name
+                        .is_some_and(|name| name.as_bytes().eq_ignore_ascii_case(domain)) =>
+                {
+                    return Ok(None);
+                }
+                None => Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "XUDP KEEP response domain differs from the requested target",
-                ));
+                )),
             }
-            Ok(SocketAddr::new(fallback.ip(), port))
         }
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "XUDP KEEP metadata has a truncated or unknown address",
         )),
     }
+    .map(Some)
 }

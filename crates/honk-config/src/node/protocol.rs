@@ -4,7 +4,7 @@ use super::headers;
 use super::validation::ValidationFailure;
 use crate::types::NodeProtocol;
 
-use super::{VlessConfig, identity_field};
+use super::{VlessConfig, WireGuardConfig, identity_field};
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TlsOptions {
@@ -19,13 +19,6 @@ pub struct TlsOptions {
     pub reality_spider_x: Option<String>,
     pub pin_sha256: Option<String>,
     pub alpn: Vec<String>,
-}
-
-/// DNS can publish an ECHConfigList for a hostname, not an IP literal.
-pub fn ech_discovery_name(server_name: &str) -> Option<&str> {
-    let name = server_name.trim_end_matches('.');
-    let host = name.trim_start_matches('[').trim_end_matches(']');
-    (!name.is_empty() && host.parse::<std::net::IpAddr>().is_err()).then_some(name)
 }
 
 impl TlsOptions {
@@ -56,6 +49,21 @@ impl TlsOptions {
         }
     }
 
+    pub(super) fn validate_pin(&self) -> Result<(), ValidationFailure> {
+        if self
+            .pin_sha256
+            .as_deref()
+            .is_some_and(|pin| parse_pin_sha256(pin).is_none())
+        {
+            // A pin replaces PKI verification, so an unusable one rejects the node.
+            return Err(ValidationFailure::new(
+                Some("tls_pin_sha256"),
+                "TLS certificate pin must be 64 hex digits",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn validate_alpn(&self) -> Result<(), ValidationFailure> {
         let mut encoded_len = 0usize;
         for protocol in &self.alpn {
@@ -76,6 +84,23 @@ impl TlsOptions {
         }
         Ok(())
     }
+}
+
+/// Parse a `pinSHA256` value (hex, optionally colon-separated) into 32 bytes.
+pub fn parse_pin_sha256(s: &str) -> Option<[u8; 32]> {
+    let hex: String = s
+        .chars()
+        .filter(|c| *c != ':' && !c.is_whitespace())
+        .collect();
+    // `from_str_radix` alone would also take a leading `+`.
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some(out)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -305,6 +330,7 @@ pub enum OutboundConfig {
     Tuic(TuicConfig),
     Juicity(JuicityConfig),
     AnyTls(AnyTlsConfig),
+    WireGuard(WireGuardConfig),
     Direct,
     Block,
     Chain(ChainConfig),
@@ -328,6 +354,7 @@ impl OutboundConfig {
             NodeProtocol::Tuic => Self::Tuic(TuicConfig::default()),
             NodeProtocol::Juicity => Self::Juicity(JuicityConfig::default()),
             NodeProtocol::AnyTLS => Self::AnyTls(AnyTlsConfig::default()),
+            NodeProtocol::WireGuard => Self::WireGuard(WireGuardConfig::default()),
             NodeProtocol::Direct => Self::Direct,
             NodeProtocol::Block => Self::Block,
             NodeProtocol::Chain => Self::Chain(ChainConfig::new(Vec::new())),
@@ -345,6 +372,7 @@ impl OutboundConfig {
             Self::Tuic(_) => NodeProtocol::Tuic,
             Self::Juicity(_) => NodeProtocol::Juicity,
             Self::AnyTls(_) => NodeProtocol::AnyTLS,
+            Self::WireGuard(_) => NodeProtocol::WireGuard,
             Self::Direct => NodeProtocol::Direct,
             Self::Block => NodeProtocol::Block,
             Self::Chain(_) => NodeProtocol::Chain,
@@ -362,6 +390,7 @@ impl OutboundConfig {
             Self::AnyTls(config) => Some(&config.tls),
             Self::Shadowsocks(_)
             | Self::Socks5(_)
+            | Self::WireGuard(_)
             | Self::Direct
             | Self::Block
             | Self::Chain(_) => None,
@@ -379,6 +408,7 @@ impl OutboundConfig {
             Self::AnyTls(config) => Some(&mut config.tls),
             Self::Shadowsocks(_)
             | Self::Socks5(_)
+            | Self::WireGuard(_)
             | Self::Direct
             | Self::Block
             | Self::Chain(_) => None,
@@ -427,6 +457,7 @@ impl OutboundConfig {
             Self::Vmess(config) => config.network.as_deref(),
             Self::Vless(config) => config.network.as_deref(),
             Self::AnyTls(config) => config.network.as_deref(),
+            Self::WireGuard(config) => config.network.as_deref(),
             _ => None,
         }
     }
@@ -480,6 +511,7 @@ impl OutboundConfig {
                 config.password.as_deref().unwrap_or(""),
             ]),
             Self::AnyTls(config) => identity_join(&[config.password.as_deref().unwrap_or("")]),
+            Self::WireGuard(config) => config.identity_fingerprint(),
             Self::Direct | Self::Block | Self::Chain(_) => String::new(),
         }
     }
