@@ -40,21 +40,14 @@ jobs:
           mkdir -p "$RUNNER_TEMP/ss-bin"
           zstd -dc "$RUNNER_TEMP/bpf-linker.tar.zst" | tar -xf - -C "$RUNNER_TEMP/ss-bin"
           export PATH="$RUNNER_TEMP/ss-bin:$PATH"
-          (
-            cd crates/honk-ebpf
-            channel=$(cut -d '"' -f2 < <(grep '^channel' rust-toolchain.toml))
-            rustup toolchain install "$channel" --profile minimal --component rust-src --component llvm-tools
-            cargo +"$channel" build --locked --release -Zbuild-std=core --target bpfel-unknown-none
-            obj=target/bpfel-unknown-none/release/honk-ebpf
-            readelf -S "$obj" | grep '\.BTF'
-            printf '%s' "$channel" > "$obj.toolchain"
-          )
+          channel=$(cut -d '"' -f2 < <(grep '^channel' crates/honk-ebpf/rust-toolchain.toml))
+          rustup toolchain install "$channel" --profile minimal --component rust-src --component llvm-tools
+          sh ci/ebpf-objects.sh build legacy-tc
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: ${{ inputs.release_tag || 'local' }}-ebpf
           path: |
-            crates/honk-ebpf/target/bpfel-unknown-none/release/honk-ebpf
-            crates/honk-ebpf/target/bpfel-unknown-none/release/honk-ebpf.toolchain
+            crates/honk-ebpf/target/bpfel-unknown-none/release/prebuilt/*
           retention-days: 1
           if-no-files-found: error
 
@@ -82,7 +75,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: ${{ inputs.release_tag || 'local' }}-ebpf
-          path: crates/honk-ebpf/target/bpfel-unknown-none/release
+          path: crates/honk-ebpf/target/bpfel-unknown-none/release/prebuilt
       - name: Build and verify Linux ${{ matrix.arch }} musl
         env:
           ARCH: ${{ matrix.arch }}
