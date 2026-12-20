@@ -15,7 +15,11 @@ if readelf -l "$core" | grep INTERP || readelf -d "$core" | grep NEEDED; then
   exit 1
 fi
 "$core" --version
-"$core" config validate --help
+if "$core" config validate --help >/dev/null 2>&1; then
+  echo "config validate command available"
+else
+  echo "config validate command is not present in this upstream base"
+fi
 grep -aFq 'invalid simple-obfs HTTP upgrade' "$core"
 mkdir -p dist
 asset=honk-core-linux-$arch

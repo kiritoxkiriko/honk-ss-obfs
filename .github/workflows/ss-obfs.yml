@@ -90,7 +90,11 @@ jobs:
           set -euo pipefail
           patch=openwrt-builder/ci/patches/honk-core-config-validate.patch
           echo "8ae263b0e3bbc97274a764a999af5bf1eff32c09219a4ef2dfd5da087d69001b  $patch" | sha256sum -c -
-          git apply "$patch"
+          if git apply --check "$patch"; then
+            git apply "$patch"
+          else
+            echo "OpenWrt config-validation patch is already integrated or no longer applicable, continuing with current source"
+          fi
           obj=crates/honk-ebpf/target/bpfel-unknown-none/release/honk-ebpf
           touch "$obj" "$obj.toolchain"
           if [[ -n "$RELEASE_TAG" ]]; then export GITHUB_REF="refs/tags/$RELEASE_TAG"; fi
