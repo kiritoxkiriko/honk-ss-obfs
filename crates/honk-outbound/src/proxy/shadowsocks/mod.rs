@@ -29,6 +29,7 @@ mod aead2022;
 mod datagram;
 #[cfg(target_os = "linux")]
 mod gro;
+mod obfs;
 mod stream;
 
 use crate::proxy::{PacketSend, PacketSlots, RecvUdpFuture, SendUdpFuture};
@@ -346,6 +347,28 @@ impl ShadowsocksHandler {
         key
     }
 
+    async fn start_tcp<T: stream::SsTransport>(
+        &self,
+        node: &Node,
+        server: T,
+        header: Vec<u8>,
+        target: SocketAddr,
+        target_domain: Option<&str>,
+    ) -> anyhow::Result<ProxyStream> {
+        let config = node.shadowsocks().unwrap();
+        let method = config.encryption.as_deref().unwrap_or("aes-128-gcm");
+        let password = config.password.as_deref().unwrap_or("");
+        if let Some(options) = config.simple_obfs_options() {
+            let host = obfs::authority(options, node.port)?;
+            let server = obfs::wrap(server, host);
+            return self
+                .start_relay(method, password, server, header, target, target_domain)
+                .await;
+        }
+        self.start_relay(method, password, server, header, target, target_domain)
+            .await
+    }
+
     /// Shared dial tail: run the cipher-family prologue on the connected
     /// server stream and return the inline codec stream (no relay task).
     async fn start_relay<T: stream::SsTransport>(
@@ -421,7 +444,7 @@ impl TcpOutbound for ShadowsocksHandler {
         crate::runtime::flow_observation::milestone(
             crate::runtime::flow_observation::Milestone::TransportReady,
         );
-        self.start_relay(method, password, server, header, target, target_domain)
+        self.start_tcp(node, server, header, target, target_domain)
             .await
     }
 
@@ -433,14 +456,11 @@ impl TcpOutbound for ShadowsocksHandler {
         server: TcpStream,
         _connect_timeout: std::time::Duration,
     ) -> anyhow::Result<ProxyStream> {
-        let config = node.shadowsocks().unwrap();
-        let method = config.encryption.as_deref().unwrap_or("aes-128-gcm");
-        let password = config.password.as_deref().unwrap_or("");
         let header = addr::encode_address(target, target_domain)?;
         crate::runtime::flow_observation::milestone(
             crate::runtime::flow_observation::Milestone::TransportReady,
         );
-        self.start_relay(method, password, server, header, target, target_domain)
+        self.start_tcp(node, server, header, target, target_domain)
             .await
     }
 
@@ -452,11 +472,8 @@ impl TcpOutbound for ShadowsocksHandler {
         target_domain: Option<&str>,
         _options: TunnelDialOptions,
     ) -> anyhow::Result<ProxyStream> {
-        let config = runtime.node.shadowsocks().unwrap();
-        let method = config.encryption.as_deref().unwrap_or("aes-128-gcm");
-        let password = config.password.as_deref().unwrap_or("");
         let header = addr::encode_address(target, target_domain)?;
-        self.start_relay(method, password, carrier, header, target, target_domain)
+        self.start_tcp(&runtime.node, carrier, header, target, target_domain)
             .await
     }
 }
